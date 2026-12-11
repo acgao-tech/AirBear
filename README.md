@@ -8,8 +8,9 @@
 It puts aircraft broadcasts (ADS-B), amateur radio traffic (APRS), and GPS positions from your own receiver on a built-in offline map.
 
 This repository is AirBear's public issue tracker. Use it to report bugs, request features, and follow known issues.
+For questions, setup help, and conversation with other users, use the [AirBear forum](https://forum.acgao.com/forums/airbear).
 
-**[Visit the AirBear website](https://airbear.acgao.com/) · [Browse issues](https://github.com/acgao-tech/AirBear/issues) · [Report an issue](https://github.com/acgao-tech/AirBear/issues/new)**
+**[Visit the AirBear website](https://airbear.acgao.com/) · [Join the forum](https://forum.acgao.com/forums/airbear) · [Browse issues](https://github.com/acgao-tech/AirBear/issues) · [Report an issue](https://github.com/acgao-tech/AirBear/issues/new)**
 
 ![AirBear on Mac showing aircraft trails, radio stations, and a selected flight with altitude, speed, heading, and messages.](assets/airspace.webp)
 
@@ -46,6 +47,11 @@ A typical receiver uses a Raspberry Pi, an RTL-SDR USB dongle, and a suitable an
 AirBear accepts aircraft data from dump1090 or readsb through an SBS feed, usually on TCP port 30003.
 For APRS, it accepts a Dire Wolf KISS feed, usually on TCP port 8001.
 The [receiver setup guide](https://acgao.com/airbear-setup/) explains how to connect your equipment.
+
+## Ask a question
+
+The [AirBear forum](https://forum.acgao.com/forums/airbear) is the place for questions, receiver setup help, and feedback.
+Post there if you are not sure whether a problem is a bug.
 
 ## Report a bug or request a feature
 
