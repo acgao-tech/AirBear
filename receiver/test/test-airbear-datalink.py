@@ -23,10 +23,8 @@ import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # (python3 -I leaves the test's directory off the path)
-from receiver_testing import (CONF, LIB, RECEIVER, changelog_version, check, equal, finish, load,  # noqa: E402
-                              receiver, wait_until)
-
-FIXTURES = os.path.join(RECEIVER, "..", "..", "Tests", "ACARS", "Fixtures")
+from receiver_testing import (CONF, LIB, RECEIVER, MissingFixture, changelog_version, check, equal,  # noqa: E402
+                              feed_fixture, finish, load, receiver, wait_until)
 
 datalink = load("airbear-datalink")
 
@@ -43,8 +41,9 @@ DUMPVDL2_LINE = ('{"vdl2":{"app":{"name":"dumpvdl2","ver":"2.7.0"},"station":"at
 
 
 def fixture_lines(name, limit=200):
-    path = os.path.join(FIXTURES, name)
-    if not os.path.exists(path):
+    try:
+        path = feed_fixture("ACARS", name)
+    except MissingFixture:
         return []
     with open(path) as f:
         return [line.rstrip("\n") for line in f if line.strip()][:limit]

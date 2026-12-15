@@ -1171,7 +1171,7 @@ def test_decoder_boundaries():
                             ("api-failed", "old failure"), ("decoder-exit", None)):
             service.handle((kind, value, old), 102, 2)
         equal(captured, [], "stale API, PCM, trace, failure and exit events are ignored")
-        equal((service.encrypted, service.ring.ms, service.api_up), ({}, 0, False),
+        equal((service.encrypted, service.ring.ms, service.api), ({}, 0, None),
               "stale events cannot change current decoder state")
         service.handle(("trace", "current trace", current), 103, 3)
         check(any(value.get("text") == "current trace" for value in captured), "current trace is accepted")
@@ -1182,7 +1182,6 @@ def test_decoder_boundaries():
         equal(service.recorder.pending, [[]], "encryption discards the canonical pending PCM too")
         api_closed = []
         service.api = SimpleNamespace(close=lambda: api_closed.append(True))
-        service.api_up = True
         service.stop_decoder()
         equal(api_closed, [True], "stopping the decoder closes its API reader")
         check(service.dec_gen > current, "stopping invalidates the decoder generation")
@@ -1545,6 +1544,8 @@ def test_malformed_requests():
             except RuntimeError:
                 pass
             check(client.closed and not client.ready, "a failed greeting closes its unprepared connection")
+            client.finish_greeting()
+            check(client.closed, "a late greeting cannot reopen a closed connection")
         finally:
             client.close()
             peer.close()
@@ -1577,7 +1578,7 @@ def test_realtime_backlog():
     client = object.__new__(spectrum.Client)
     # Pause the writer so this checks queued transport behavior deterministically.
     client.conn = server
-    client.closed = False
+    client.phase = spectrum.ClientPhase.READY
     client.queue = spectrum.collections.deque()
     client.condition = threading.Condition()
     client.answers = 0

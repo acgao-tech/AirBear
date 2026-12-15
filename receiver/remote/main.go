@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand"
 	"net"
 	"net/url"
 	"os"
@@ -37,6 +38,26 @@ type persisted struct {
 	Clients    map[string]string `json:"clients"`    // device -> label; receiver-specific approval
 	PublicKeys map[string]string `json:"publicKeys"` // approved device keys; an ID alone proves nothing
 }
+
+// Existing account files encode enrollment in the session and realm fields.
+type accountPhase uint8
+
+const (
+	signedOut accountPhase = iota
+	awaitingRealm
+	enrolled
+)
+
+func (p persisted) phase() accountPhase {
+	if p.Session == "" {
+		return signedOut
+	}
+	if p.RealmID == "" {
+		return awaitingRealm
+	}
+	return enrolled
+}
+
 type attempt struct {
 	State, Verifier, Token string
 	Expires                time.Time
@@ -105,9 +126,9 @@ func (s *service) control(ctx context.Context, r controlRequest) (any, error) {
 		s.mu.Lock()
 		status := s.status
 		s.mu.Unlock()
-		return map[string]any{"signedIn": p.Session != "", "status": status, "realmID": p.RealmID, "receiverID": p.DeviceID, "clients": p.Clients}, nil
+		return map[string]any{"signedIn": p.phase() != signedOut, "status": status, "realmID": p.RealmID, "receiverID": p.DeviceID, "clients": p.Clients}, nil
 	case "start":
-		if p.Session != "" {
+		if p.phase() != signedOut {
 			return nil, fmt.Errorf("Disconnect this receiver's account before signing in again")
 		}
 		if err := s.api.checkin(ctx, p.DeviceID, ""); err != nil {
@@ -153,7 +174,7 @@ func (s *service) control(ctx context.Context, r controlRequest) (any, error) {
 		s.notify()
 		return map[string]any{"signedIn": true}, nil
 	case "sponsor":
-		if p.Session == "" || p.RealmID == "" {
+		if p.phase() != enrolled {
 			return nil, fmt.Errorf("Wait until the receiver connects to remote access")
 		}
 		var req struct {
@@ -216,14 +237,14 @@ func (s *service) control(ctx context.Context, r controlRequest) (any, error) {
 		return map[string]any{}, err
 	case "disconnect":
 		// Leave first: a failed request preserves a working connection and its credentials.
-		if p.Session != "" && p.RealmID != "" {
+		if p.phase() == enrolled {
 			if err := s.api.call(ctx, "POST", "remote/leave", p.Session, map[string]any{"deviceID": p.DeviceID, "realmID": p.RealmID}, nil); err != nil {
 				if !authorizationEnded(err) {
 					return nil, err
 				}
 			}
 		}
-		if p.Session != "" {
+		if p.phase() != signedOut {
 			if err := s.api.call(ctx, "DELETE", "account/session", p.Session, nil, nil); err != nil {
 				if !authorizationEnded(err) {
 					return nil, err
@@ -255,10 +276,9 @@ func authorizationEnded(err error) bool {
 func (s *service) run(ctx context.Context) {
 	for ctx.Err() == nil {
 		p := s.snapshot()
-		if p.Session != "" {
+		if p.phase() != signedOut {
 			s.connected(ctx, p)
-		}
-		if p.Session == "" {
+		} else {
 			s.setStatus("Off")
 		}
 		select {
@@ -270,6 +290,43 @@ func (s *service) run(ctx context.Context) {
 	}
 }
 
+// A connected receiver's checks. The node's own state is local and free, so it is read often: Cosmic
+// deletes the node of a receiver that was removed or left, and tsnet then reports NeedsLogin. Asking
+// Cosmic whether the session still stands costs it a request and half a dozen database reads from
+// every receiver there is, so that is asked a few times an hour: 1.13.0 asked every 30 seconds,
+// 2,880 requests a day from each receiver. A viewer's connection is checked against Cosmic as it
+// arrives (proofFor), so a revoked session admits no one in the meantime.
+const (
+	localCheckInterval = 30 * time.Second
+	statusInterval     = 15 * time.Minute
+	statusIntervalMax  = time.Hour
+	checkinInterval    = time.Hour
+)
+
+// jittered is a time within a tenth either side of d, so receivers that started together do not ask together.
+func jittered(d time.Duration, random func() float64) time.Duration {
+	return time.Duration(float64(d) * (0.9 + 0.2*random()))
+}
+
+// afterStatus is how long to wait before asking Cosmic for its status again. After an answer it is
+// the usual interval. After failures in a row (Cosmic out of reach, busy, or limiting this receiver)
+// it doubles with each, to an hour at most, and is never less than the Retry-After Cosmic gave.
+func afterStatus(err error, failures int, random func() float64) time.Duration {
+	wait := statusInterval
+	for i := 1; i < failures && wait < statusIntervalMax; i++ {
+		wait *= 2
+	}
+	if wait > statusIntervalMax {
+		wait = statusIntervalMax
+	}
+	wait = jittered(wait, random)
+	var failure *apiError
+	if errors.As(err, &failure) && failure.RetryAfter > wait {
+		wait = min(failure.RetryAfter, 6*time.Hour)
+	}
+	return wait
+}
+
 func (s *service) setStatus(status string) { s.mu.Lock(); s.status = status; s.mu.Unlock() }
 func (s *service) connected(ctx context.Context, p persisted) {
 	s.setStatus("Connecting")
@@ -278,7 +335,7 @@ func (s *service) connected(ctx context.Context, p persisted) {
 		return
 	}
 	stateDir := filepath.Join(s.dir, "node")
-	if p.RealmID == "" {
+	if p.phase() == awaitingRealm {
 		if err := os.RemoveAll(stateDir); err != nil {
 			s.setStatus("Cannot reset remote node state")
 			return
@@ -286,7 +343,7 @@ func (s *service) connected(ctx context.Context, p persisted) {
 	}
 	var key string
 	_, stateErr := os.Stat(filepath.Join(stateDir, "tailscaled.state"))
-	if p.RealmID == "" || errors.Is(stateErr, os.ErrNotExist) {
+	if p.phase() == awaitingRealm || errors.Is(stateErr, os.ErrNotExist) {
 		joinCtx, cancel := context.WithTimeout(ctx, 55*time.Second)
 		joined, err := s.api.join(joinCtx, p.DeviceID, p.Session)
 		cancel()
@@ -363,9 +420,12 @@ func (s *service) connected(ctx context.Context, p persisted) {
 			}
 		}
 	}()
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(localCheckInterval)
 	defer ticker.Stop()
-	checks := 0
+	// The check-in above has just shown the session stands.
+	nextStatus := time.Now().Add(jittered(statusInterval, rand.Float64))
+	nextCheckin := time.Now().Add(checkinInterval)
+	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -375,24 +435,30 @@ func (s *service) connected(ctx context.Context, p persisted) {
 		case <-s.wake:
 			return
 		case <-ticker.C:
-			checks++
-			// Session revocation must close listeners, even while WireGuard remains healthy.
-			var status struct {
-				Enabled bool `json:"enabled"`
-			}
-			err := s.api.call(ctx, "GET", "remote/status", p.Session, nil, &status)
-			if err != nil {
-				var e *apiError
-				if errors.As(err, &e) && (e.Status == 401 || e.Status == 403) {
-					s.setStatus("Sign in again to enable remote access")
-					return
+			now := time.Now()
+			if !now.Before(nextStatus) {
+				// Session revocation must close listeners, even while WireGuard remains healthy.
+				var status struct {
+					Enabled bool `json:"enabled"`
 				}
-			} else if !status.Enabled {
-				s.setStatus("Remote access is disabled in Cosmic")
-				return
+				err := s.api.call(ctx, "GET", "remote/status", p.Session, nil, &status)
+				if err != nil {
+					if authorizationEnded(err) {
+						s.setStatus("Sign in again to enable remote access")
+						return
+					}
+					failures++
+				} else if !status.Enabled {
+					s.setStatus("Remote access is disabled in Cosmic")
+					return
+				} else {
+					failures = 0
+				}
+				nextStatus = now.Add(afterStatus(err, failures, rand.Float64))
 			}
-			if checks%120 == 0 {
+			if !now.Before(nextCheckin) {
 				_ = s.api.checkin(ctx, p.DeviceID, p.Session)
+				nextCheckin = now.Add(checkinInterval)
 			}
 			if local, e := node.LocalClient(); e == nil {
 				if state, e := local.Status(ctx); e == nil && state.BackendState == "NeedsLogin" {

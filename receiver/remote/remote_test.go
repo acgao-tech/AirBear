@@ -10,6 +10,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -325,5 +327,51 @@ func TestReceiverRevocationClosesActiveConnections(t *testing.T) {
 	var data [1]byte
 	if _, err := b.Read(data[:]); err != io.EOF {
 		t.Fatalf("active connection survived revocation: %v", err)
+	}
+}
+
+func TestStatusCheckSchedule(t *testing.T) {
+	low, mid, high := func() float64 { return 0 }, func() float64 { return 0.5 }, func() float64 { return 1 }
+	// An answer: the usual interval, a tenth either side.
+	if got := afterStatus(nil, 0, mid); got != statusInterval {
+		t.Fatalf("after an answer: %v", got)
+	}
+	if lo, hi := afterStatus(nil, 0, low), afterStatus(nil, 0, high); lo != statusInterval*9/10 || hi != statusInterval*11/10 {
+		t.Fatalf("jitter: %v to %v", lo, hi)
+	}
+	// Failures in a row double the wait, to an hour at most.
+	unreachable := fmt.Errorf("Cosmic could not be reached")
+	for failures, want := range map[int]time.Duration{1: statusInterval, 2: 2 * statusInterval, 3: statusIntervalMax, 9: statusIntervalMax} {
+		if got := afterStatus(unreachable, failures, mid); got != want {
+			t.Fatalf("after %d failures: %v, want %v", failures, got, want)
+		}
+	}
+	// Cosmic's Retry-After is honoured when it asks for longer, within reason, and never shortens the wait.
+	if got := afterStatus(&apiError{Status: 429, RetryAfter: 2 * time.Hour}, 1, mid); got != 2*time.Hour {
+		t.Fatalf("Retry-After: %v", got)
+	}
+	if got := afterStatus(&apiError{Status: 429, RetryAfter: 48 * time.Hour}, 1, mid); got != 6*time.Hour {
+		t.Fatalf("Retry-After cap: %v", got)
+	}
+	if got := afterStatus(&apiError{Status: 429, RetryAfter: time.Second}, 1, mid); got != statusInterval {
+		t.Fatalf("short Retry-After: %v", got)
+	}
+	// Nothing asks Cosmic more often than the local check runs.
+	if statusInterval < 10*localCheckInterval {
+		t.Fatalf("status interval %v is too close to the local check", statusInterval)
+	}
+}
+
+func TestRetryAfterIsRead(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"Too many requests"}`))
+	}))
+	defer server.Close()
+	api := &cosmicAPI{base: server.URL + "/", http: server.Client()}
+	var failure *apiError
+	if err := api.call(context.Background(), "GET", "remote/status", "token", nil, nil); !errors.As(err, &failure) || failure.Status != 429 || failure.RetryAfter != 2*time.Minute {
+		t.Fatalf("got %#v", err)
 	}
 }

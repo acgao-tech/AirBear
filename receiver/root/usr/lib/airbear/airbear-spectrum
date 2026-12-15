@@ -21,6 +21,7 @@
 #     --port 14420 --audio-port 14421 --run-dir /tmp/spectrum --dongle 0
 #
 import array
+from enum import Enum, auto
 import base64
 import collections
 import copy
@@ -448,12 +449,17 @@ class EventQueue(queue.Queue):
         return item
 
 
+class ClientPhase(Enum):
+    GREETING = auto()
+    READY = auto()
+    CLOSED = auto()
+
+
 class Client:
     def __init__(self, conn: socket.socket):
         self.conn = conn
         self.queue = collections.deque()
-        self.closed = False
-        self.ready = False
+        self.phase = ClientPhase.GREETING
         self.requests = 0
         self.answers = 0
         self.lock = threading.Lock()
@@ -474,6 +480,19 @@ class Client:
         self.next_frame = 0.0
         self.next_scope = 0.0
         threading.Thread(target=self._write, daemon=True).start()
+
+    @property
+    def ready(self) -> bool:
+        return self.phase is ClientPhase.READY
+
+    @property
+    def closed(self) -> bool:
+        return self.phase is ClientPhase.CLOSED
+
+    def finish_greeting(self):
+        with self.condition:
+            if self.phase is ClientPhase.GREETING:
+                self.phase = ClientPhase.READY
 
     def send(self, obj: dict, droppable: bool = False) -> bool:
         """Keep recent frames and preserve the order of required control lines."""
@@ -561,7 +580,7 @@ class Client:
         with self.condition:
             if self.closed:
                 return
-            self.closed = True
+            self.phase = ClientPhase.CLOSED
             self.recording = None
             self.condition.notify_all()
         try:
@@ -628,7 +647,7 @@ class Port:
     def live(self) -> list:
         with self.lock:
             self.clients = [client for client in self.clients if not client.closed or client.pending]
-            return [client for client in self.clients if client.ready and not client.closed]
+            return [client for client in self.clients if client.ready]
 
     def close(self):
         try:
@@ -825,7 +844,6 @@ class Spectrum:
         self.dec_flag = None
         self.dec_vfo = None
         self.hold_decoder = 0.0
-        self.api_up = False
         self.api = None
         self.rds = None
         self.traces = []
@@ -1368,15 +1386,13 @@ class Spectrum:
         if self.api is not None:
             self.api.close()
             self.api = None
-        self.api_up = False
         stop_group(proc)
         self.close_udp()
         self.reset_channel(time.time())
 
     def ensure_api(self):
-        if self.api_up or not self.digital or self.dec is None:
+        if self.api is not None or not self.digital or self.dec is None:
             return
-        self.api_up = True
         gen = self.dec_gen
         self.api = _Api(self.api_port, lambda kind, value: self.events.put((kind, value, gen)))
         self.api.start()
@@ -1788,7 +1804,7 @@ class Spectrum:
                 except Exception:
                     client.close()
                     raise
-                client.ready = True
+                client.finish_greeting()
         elif kind == "op":
             _kind, client, message = item
             if message.get("op") == "demod" and client.kind == "picture":
@@ -1842,7 +1858,6 @@ class Spectrum:
         elif kind == "api":
             self.on_api(item[1], now)
         elif kind == "api-failed":
-            self.api_up = False
             if self.api is not None:
                 self.api.close()
                 self.api = None

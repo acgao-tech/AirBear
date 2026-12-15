@@ -584,10 +584,14 @@ static int design_hilbert(float *h, int n) {
 
 /* ---- RDS block layer ---- */
 
+typedef enum {
+    RDS_HUNT = -1, RDS_BLOCK_A, RDS_BLOCK_B, RDS_BLOCK_C, RDS_BLOCK_D
+} RdsPhase;
+
 typedef struct {
     uint32_t sr;
     int filled;
-    int phase; /* -1 hunt, else next block index expected */
+    RdsPhase phase;
     int wait;
     int synced;
     uint16_t blk[4];
@@ -628,7 +632,7 @@ static void rds_init(void) {
     g_rds.ps[8] = 0;
     memset(g_rds.rt, ' ', 64);
     g_rds.rt[64] = 0;
-    g_rds.phase = -1;
+    g_rds.phase = RDS_HUNT;
     g_rds.group[0] = 0;
     g_stereo_lock = 0;
 }
@@ -721,11 +725,11 @@ static void rds_on_group(Rds *r) {
     if (r->ps_dirty || r->rt_dirty) rds_emit(0);
 }
 
-static int rds_offset_ok(int idx, uint16_t syn) {
-    if (idx == 0) return syn == OFF_A;
-    if (idx == 1) return syn == OFF_B;
-    if (idx == 2) return syn == OFF_C || syn == OFF_CP;
-    if (idx == 3) return syn == OFF_D;
+static int rds_offset_ok(RdsPhase idx, uint16_t syn) {
+    if (idx == RDS_BLOCK_A) return syn == OFF_A;
+    if (idx == RDS_BLOCK_B) return syn == OFF_B;
+    if (idx == RDS_BLOCK_C) return syn == OFF_C || syn == OFF_CP;
+    if (idx == RDS_BLOCK_D) return syn == OFF_D;
     return 0;
 }
 
@@ -736,19 +740,19 @@ static void rds_push_bit(Rds *r, int bit) {
         r->filled++;
         if (r->filled < 26) return;
     }
-    if (r->phase >= 0) {
+    if (r->phase != RDS_HUNT) {
         r->wait--;
         if (r->wait > 0) return;
         syn = rds_syndrome(r->sr);
         if (!rds_offset_ok(r->phase, syn)) {
-            r->phase = -1;
+            r->phase = RDS_HUNT;
             return;
         }
         r->blk[r->phase] = (uint16_t)((r->sr >> 10) & 0xFFFFu);
-        if (r->phase == 3) {
+        if (r->phase == RDS_BLOCK_D) {
             rds_on_group(r);
             r->synced = 1;
-            r->phase = 0;
+            r->phase = RDS_BLOCK_A;
         } else {
             r->phase++;
         }
@@ -758,7 +762,7 @@ static void rds_push_bit(Rds *r, int bit) {
     syn = rds_syndrome(r->sr);
     if (syn == OFF_A) {
         r->blk[0] = (uint16_t)((r->sr >> 10) & 0xFFFFu);
-        r->phase = 1;
+        r->phase = RDS_BLOCK_B;
         r->wait = 26;
     }
 }

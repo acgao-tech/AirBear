@@ -12,6 +12,8 @@ import socket
 import sqlite3
 import tempfile
 import threading
+from dataclasses import dataclass
+from typing import BinaryIO
 
 from .codec import iround
 from .recorder import RULES, Report
@@ -119,7 +121,7 @@ class Server:
                     data = conn.recv(65536)
                 except socket.timeout:
                     # Keep ordinary idle connections usable. Release snapshots and partial uploads promptly.
-                    if pending or pages.queries or upload.file is not None:
+                    if pending or pages.queries or upload.receiving is not None:
                         return
                     continue
                 if not data:
@@ -377,7 +379,8 @@ def _upload(recorder, ident, message: dict, upload: _Upload) -> dict:
     if isinstance(seq, bool) or not isinstance(seq, int):
         upload.abort()
         return {"id": ident, "ok": False, "error": "invalid", "message": "seq"}
-    if seq != upload.seq:
+    part = upload.receiving
+    if seq != (part.seq if part else 0):
         upload.abort()
         return {"id": ident, "ok": False, "error": "invalid", "message": "seq"}
     if seq == 0:
@@ -385,10 +388,11 @@ def _upload(recorder, ident, message: dict, upload: _Upload) -> dict:
         if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in digest):
             upload.abort()
             return {"id": ident, "ok": False, "error": "invalid", "message": "sha256"}
-        upload.digest = digest.lower()
         directory = os.path.dirname(recorder.path) or "."
-        handle_fd, upload.path = tempfile.mkstemp(prefix="history-upload-", dir=directory)
-        upload.file = os.fdopen(handle_fd, "wb")
+        handle = tempfile.NamedTemporaryFile(mode="wb", prefix="history-upload-", dir=directory, delete=False)
+        part = _ReceivingUpload(handle, handle.name, digest.lower())
+        upload.receiving = part
+    assert part is not None
     data = message.get("data", "")
     if data:
         if not isinstance(data, str):
@@ -402,28 +406,23 @@ def _upload(recorder, ident, message: dict, upload: _Upload) -> dict:
         if len(blob) > MAX_CHUNK:
             upload.abort()
             return {"id": ident, "ok": False, "error": "invalid", "message": "chunk"}
-        upload.size += len(blob)
-        if upload.size > MAX_UPLOAD:
+        part.size += len(blob)
+        if part.size > MAX_UPLOAD:
             upload.abort()
             return {"id": ident, "ok": False, "error": "invalid", "message": "too large"}
-        assert upload.file is not None
-        upload.file.write(blob)
-    upload.seq += 1
+        part.file.write(blob)
+    part.seq += 1
     if not message.get("eof"):
         return {"id": ident, "ok": True}
-    if upload.file is None or upload.digest is None:
-        upload.abort()
-        return {"id": ident, "ok": False, "error": "invalid", "message": "sha256"}
-    upload.file.close()
-    upload.file = None
+    part.file.close()
     digest = hashlib.sha256()
-    with open(upload.path, "rb") as handle:
+    with open(part.path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
-    if digest.hexdigest() != upload.digest:
+    if digest.hexdigest() != part.digest:
         upload.abort()
         return {"id": ident, "ok": False, "error": "invalid", "message": "checksum"}
-    result = recorder.adopt(upload.path)
+    result = recorder.adopt(part.path)
     if result == "busy":
         upload.abort()
         return {"id": ident, "ok": False, "error": "busy", "message": "sightings"}
@@ -434,33 +433,32 @@ def _upload(recorder, ident, message: dict, upload: _Upload) -> dict:
         upload.abort()
         return {"id": ident, "ok": False, "error": "invalid", "message": result}
     # adopt renamed the temp file onto the database; don't delete it
-    upload.path = None
-    upload.seq = 0
-    upload.digest = None
-    upload.size = 0
+    upload.receiving = None
     return {"id": ident, "ok": True}
+
+
+@dataclass
+class _ReceivingUpload:
+    file: BinaryIO
+    path: str
+    digest: str
+    seq: int = 0
+    size: int = 0
 
 
 class _Upload:
     def __init__(self):
-        self.seq = 0
-        self.file = None
-        self.path: str | None = None
-        self.digest: str | None = None
-        self.size = 0
+        self.receiving: _ReceivingUpload | None = None
 
     def abort(self) -> None:
-        if self.file is not None:
-            try:
-                self.file.close()
-            except OSError:
-                pass
-            self.file = None
-        _drop(self.path)
-        self.path = None
-        self.seq = 0
-        self.digest = None
-        self.size = 0
+        part, self.receiving = self.receiving, None
+        if part is None:
+            return
+        try:
+            part.file.close()
+        except OSError:
+            pass
+        _drop(part.path)
 
 
 def _drop(path: str | None) -> None:

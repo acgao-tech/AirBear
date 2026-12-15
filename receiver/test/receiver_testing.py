@@ -59,10 +59,32 @@ def load(script: str, name: str | None = None):
     return module
 
 
+# MARK: - Fixtures
+
+class MissingFixture(Exception):
+    """A recording this copy of the receiver doesn't have. run() skips the test that needs it."""
+
+
+def existing_fixture(*paths) -> str:
+    """The first of `paths` that exists."""
+    for path in paths:
+        if os.path.exists(path):
+            return os.path.normpath(path)
+    raise MissingFixture(os.path.basename(paths[0]))
+
+
+def feed_fixture(feed: str, name: str) -> str:
+    """A recorded feed. AirBear's own repository keeps them with the app's tests, in Tests/<feed>/Fixtures. The public
+    copy of the receiver has the ones that can be shared, in test/feed-fixtures/<feed> (Scripts/publish-receiver.py)."""
+    return existing_fixture(os.path.join(HERE, "feed-fixtures", feed, name),
+                            os.path.join(RECEIVER, "..", "..", "Tests", feed, "Fixtures", name))
+
+
 # MARK: - Checks
 
 checks = 0
 failures = 0
+skipped = 0
 
 
 def check(condition, what):
@@ -77,9 +99,20 @@ def equal(a, b, what):
     check(a == b, f"{what}: {a!r} != {b!r}")
 
 
+def run(*tests):
+    """Runs each test, and skips one whose recording isn't in this copy, saying so."""
+    global skipped
+    for test in tests:
+        try:
+            test()
+        except MissingFixture as missing:
+            skipped += 1
+            print(f"SKIP: {test.__name__} needs {missing}, which this copy doesn't have")
+
+
 def finish() -> int:
     """Says how many checks there were and how many failed; the exit status (1 if any failed)."""
-    print(f"{checks} checks, {failures} failed")
+    print(f"{checks} checks, {failures} failed" + (f", {skipped} tests skipped" if skipped else ""))
     return 1 if failures else 0
 
 

@@ -27,11 +27,10 @@ import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # (python3 -I leaves the test's directory off the path)
-from receiver_testing import (CONF, LIB, RECEIVER, check, equal, fake_sysfs, finish, load, receiver,  # noqa: E402
-                              unplug, wait_until)
+from receiver_testing import (CONF, LIB, MissingFixture, check, equal, fake_sysfs, feed_fixture,  # noqa: E402
+                              finish, load, receiver, unplug, wait_until)
 
 DIREWOLF_CONF = os.path.join(LIB, "direwolf.conf")
-FIXTURES = os.path.join(RECEIVER, "..", "..", "Tests", "APRSDepth", "Fixtures")
 
 aprs = load("airbear-aprs")
 
@@ -43,14 +42,13 @@ def kiss(payload: bytes, command: int = 0x00) -> bytes:
 
 def fixture_frames() -> list:
     """Direwolf's KISS frames for the fixtures, each with its FENDs, or a few made here."""
-    path = os.path.join(FIXTURES, "direwolf.kiss")
-    if os.path.exists(path):
-        with open(path, "rb") as f:
+    try:
+        with open(feed_fixture("APRSDepth", "direwolf.kiss"), "rb") as f:
             data = f.read()
-        frames = [b"\xc0" + part + b"\xc0" for part in data.split(b"\xc0") if part]
-        if frames:
-            return frames
-    return [kiss(bytes(range(1, 40)) + bytes([n])) for n in range(50)]
+    except MissingFixture:
+        data = b""
+    frames = [b"\xc0" + part + b"\xc0" for part in data.split(b"\xc0") if part]
+    return frames or [kiss(bytes(range(1, 40)) + bytes([n])) for n in range(50)]
 
 
 class Collector:

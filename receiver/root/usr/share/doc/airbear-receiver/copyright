@@ -10,18 +10,42 @@ Comment: The decoders in usr/lib/airbear are built from the source tarballs name
 
 Files: *
 Copyright: 2025-2026 ACGAO
-License: All rights reserved.
+License: Expat
+ MIT License
+ .
+ Copyright (c) 2025-2026 ACGAO
+ .
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 
 Files: usr/lib/airbear/airbear-pan
 Copyright: 2026 ACGAO
-License: All rights reserved.
+License: Expat
+ The MIT License, as above.
  airbear-pan, the program airbear-spectrum runs. It opens one RTL-SDR, computes the spectrum and demodulates.
  Built from airbear-pan.c, published next to this package, by build-pan.sh. It links Debian's librtlsdr
- (the librtlsdr0 this package depends on), which brings libusb and libudev.
+ (the librtlsdr0 this package depends on), which brings libusb and libudev;
+ librtlsdr is under the GPL, version 2 or later.
 
 Files: usr/lib/airbear/airbear-remote
 Copyright: 2026 ACGAO
-License: All rights reserved.
+License: Expat
+ The MIT License, as above.
  The Go runtime and the linked dependencies retain their own licenses.
  Their notices are installed in remote-licenses.txt beside this file.
  The source and locked Go module are published in airbear-remote-source.tar.xz.
@@ -113,7 +137,7 @@ License: MIT
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 
-Files: usr/lib/airbear/auto_rx/*
+Files: usr/lib/airbear/auto_rx/* usr/lib/airbear/station.cfg.in
 Copyright: 2018-2026 Mark Jessop and the radiosonde_auto_rx contributors
            (https://github.com/projecthorus/radiosonde_auto_rx)
 License: GPL-3+
@@ -124,7 +148,8 @@ License: GPL-3+
  .
  Modified: autorx/airbear.py (new), autorx/config.py and auto_rx.py add an exporter that sends every field of
  each frame to airbear-sonde over UDP; auto_rx.py and autorx/utils.py no longer ask GitHub for the latest
- version (auto_rx-airbear.patch).
+ version (auto_rx-airbear.patch). station.cfg.in is its example settings (station.cfg.example) with placeholders
+ that airbear-sonde fills in.
  .
  On Debian systems, the complete text of the GNU General Public License version 3 is in
  /usr/share/common-licenses/GPL-3.

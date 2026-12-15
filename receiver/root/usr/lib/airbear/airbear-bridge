@@ -49,6 +49,7 @@ import os
 import signal
 import socket
 import sys
+from enum import Enum, auto
 import threading
 
 sys.dont_write_bytecode = True
@@ -606,6 +607,12 @@ class Advertisement(PropertiesMixin, dbus.service.Object):
 #
 # MARK: - Main
 #
+class AdvertisingPhase(Enum):
+    STARTING = auto()
+    RETRYING = auto()
+    REGISTERED = auto()
+
+
 def main():
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
@@ -690,16 +697,16 @@ def main():
         arg0=BLUEZ_SERVICE,
     )
 
-    advertising = {"failed": False, "registered": False, "problem": None}
+    advertising = AdvertisingPhase.STARTING
 
     # for "airbear status"
     def write_status():
         try:
             write_json(BLUETOOTH_STATUS_PATH, {
                 "name": DEVICE_NAME,
-                "advertising": advertising["registered"],
+                "advertising": advertising is AdvertisingPhase.REGISTERED,
                 "connected": len(bridge.devices),
-                "problem": advertising["problem"],
+                "problem": "can't advertise yet; retrying" if advertising is AdvertisingPhase.RETRYING else None,
             })
         except OSError:
             pass
@@ -714,16 +721,18 @@ def main():
         return False
 
     def on_register_adv():
-        advertising.update(failed=False, registered=True, problem=None)
+        nonlocal advertising
+        advertising = AdvertisingPhase.REGISTERED
         write_status()
         log(f"BLE peripheral advertising as '{DEVICE_NAME}'")
 
     # Advertising fails while the controller can't advertise, e.g. while a central is still connected after a
     # restart. The GATT service keeps working for connected centrals, so retry rather than exit.
     def on_register_adv_error(e):
-        if not advertising["failed"]:
+        nonlocal advertising
+        if advertising is not AdvertisingPhase.RETRYING:
             log(f"Failed to register advertisement (retrying every {ADVERTISE_RETRY_SECONDS}s): {e}")
-            advertising.update(failed=True, problem="can't advertise yet; retrying")
+            advertising = AdvertisingPhase.RETRYING
             write_status()
         GLib.timeout_add_seconds(ADVERTISE_RETRY_SECONDS, register_advertisement)
 

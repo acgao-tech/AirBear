@@ -12,7 +12,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from receiver_testing import RECEIVER, check, equal, finish  # noqa: E402
+from receiver_testing import RECEIVER, check, equal, feed_fixture, finish, run  # noqa: E402
 
 sys.path.insert(0, os.path.join(RECEIVER, "root", "usr", "lib", "airbear"))
 import history  # noqa: E402
@@ -22,12 +22,11 @@ from history.datalink import Datalink  # noqa: E402
 from history.recorder import Recorder  # noqa: E402
 from history.rid import RidFeed  # noqa: E402
 
-ROOT = os.path.normpath(os.path.join(RECEIVER, "..", "..", "Tests"))
-TNC2 = os.path.join(ROOT, "APRSDepth", "Fixtures", "direwolf-sent.tnc2")
-KISS = os.path.join(ROOT, "APRSDepth", "Fixtures", "direwolf.kiss")
-ACARS = os.path.join(ROOT, "ACARS", "Fixtures", "acarsdec.jsonl")
-VDL2 = os.path.join(ROOT, "ACARS", "Fixtures", "dumpvdl2.jsonl")
-RID = os.path.join(ROOT, "RemoteID", "Fixtures", "flight.jsonl")
+TNC2 = ("APRSDepth", "direwolf-sent.tnc2")
+KISS = ("APRSDepth", "direwolf.kiss")
+ACARS = ("ACARS", "acarsdec.jsonl")
+VDL2 = ("ACARS", "dumpvdl2.jsonl")
+RID = ("RemoteID", "flight.jsonl")
 WHEN = 1_700_000_000_000
 
 
@@ -82,7 +81,7 @@ def test_aprs_positions():
 
 
 def test_aprs_kiss_fixture():
-    frames, rest = take_kiss(open(KISS, "rb").read())
+    frames, rest = take_kiss(open(feed_fixture(*KISS), "rb").read())
     check(frames, "the Direwolf capture has KISS frames")
     check(not rest or rest == b"\xc0", "the capture ends on a frame boundary")
     positions = []
@@ -257,12 +256,12 @@ def _near_event(report, lat, lon, what):
     equal(report.event["lon"], history.microdegrees(lon), what + " longitude")
 
 
-def _lines(path):
-    return [line.decode("utf-8", "replace").rstrip("\r\n") for line in open(path, "rb") if line.strip()]
+def _lines(fixture):
+    return [line.decode("utf-8", "replace").rstrip("\r\n") for line in open(feed_fixture(*fixture), "rb") if line.strip()]
 
 
-def _jsonl(path):
-    return [line.decode("utf-8").rstrip("\r\n") for line in open(path, "rb") if line.strip()]
+def _jsonl(fixture):
+    return [line.decode("utf-8").rstrip("\r\n") for line in open(feed_fixture(*fixture), "rb") if line.strip()]
 
 
 def _find(lines, text):
@@ -293,12 +292,7 @@ def _event(path, kind):
 
 
 def main() -> int:
-    test_aprs_positions()
-    test_aprs_kiss_fixture()
-    test_ais()
-    test_datalink()
-    test_remote_id()
-    test_stored()
+    run(test_aprs_positions, test_aprs_kiss_fixture, test_ais, test_datalink, test_remote_id, test_stored)
     return finish()
 
 

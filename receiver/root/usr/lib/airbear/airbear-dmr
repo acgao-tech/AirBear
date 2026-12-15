@@ -47,6 +47,8 @@
 #
 #   python3 airbear-dmr --decoder ../../../../test/fake-dsd-neo.py --port 14410 --voice-port 14411 --run-dir /tmp/dmr
 #
+from enum import Enum, auto
+
 import argparse
 import array
 import base64
@@ -974,6 +976,17 @@ class CallTracker:
 #
 # MARK: - Gain
 #
+@dataclass(frozen=True)
+class ProposedGain:
+    gain: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class RequestedGain(ProposedGain):
+    request: int
+
+
 class ClipGuard:
     """DMR_GAIN=auto: AirBear's guard against a nearby radio overloading the dongle, which dsd-neo reports ("RF Level
     CLIP 40.6%") and never acts on, and which the tuner's own AGC makes worse. dsd-neo says so once as a transmission
@@ -1027,7 +1040,7 @@ class ClipGuard:
         self.burst = None  # the transmission going on: {"peak": highest clipping, "decoded": anything decoded}
         self.heavy = collections.deque()  # when transmissions that clipped heavily but decoded ended
         self.lower = False  # a step down, waiting for the air to be quiet
-        self.asking = None  # the change asked of dsd-neo and not yet taken: {"gain", "reason", "request": its id}
+        self.asking: ProposedGain | RequestedGain | None = None
         self.reason = None
         self.ceiling = None  # the gain it last stepped down from...
         self.until = None  # ...which it goes back up to no sooner than this
@@ -1105,7 +1118,7 @@ class ClipGuard:
             self.lower = False
             return None
         if self.asking is not None:
-            return self.asking["gain"] if self.asking["request"] is None else None
+            return None if isinstance(self.asking, RequestedGain) else self.asking.gain
         calm = self.changed if self.warned is None else max(self.changed, self.warned)  # (since the change or warning)
         if self.lower:
             if self.gain <= AUTO_FLOOR:
@@ -1121,7 +1134,7 @@ class ClipGuard:
                 reason = f"no clipping for {int(self.backoff) // 60} minutes ({self.ceiling} dB clipped before)"
         else:
             return None
-        self.asking = {"gain": gain, "reason": reason, "request": None}
+        self.asking = ProposedGain(gain, reason)
         return gain
 
     def sent(self, request):
@@ -1131,22 +1144,22 @@ class ClipGuard:
             if request is None:
                 self.asking = None
             else:
-                self.asking["request"] = request
+                self.asking = RequestedGain(self.asking.gain, self.asking.reason, request)
 
     def reconnected(self):
         """dsd-neo's API is open again: a change it never answered is asked again, as it was, once the air is quiet
         (dsd-neo may or may not have had it, and asking twice costs only a second reopen)."""
-        if self.asking is not None:
-            self.asking["request"] = None
+        if isinstance(self.asking, RequestedGain):
+            self.asking = ProposedGain(self.asking.gain, self.asking.reason)
 
     def answered(self, request, ok: bool, tick: float):
         """dsd-neo's answer to request `request` (its id): True when it took the gain asked for, which is the gain now,
         False when it refused it (the change waits 15 minutes, or for the next clipping that hurts), or None when the
         request wasn't the guard's."""
-        if self.asking is None or request is None or self.asking["request"] != request:
+        if not isinstance(self.asking, RequestedGain) or self.asking.request != request:
             return None
         asking, self.asking = self.asking, None
-        down = asking["gain"] < self.gain
+        down = asking.gain < self.gain
         self.changed = tick
         self.heavy.clear()
         if down:
@@ -1159,7 +1172,7 @@ class ClipGuard:
             elif self.gain >= self.ceiling:
                 self.backoff = min(CEILING_SECONDS, self.backoff * 2)  # (back up where it clipped, and clipping again)
             self.ceiling, self.until = self.gain, tick + self.backoff
-        self.gain, self.reason = asking["gain"], asking["reason"]
+        self.gain, self.reason = asking.gain, asking.reason
         return True
 
 
@@ -1802,7 +1815,7 @@ class Feed:
         elif took is False:
             error = answer.get("error")
             why = error.get("message") if isinstance(error, dict) else None
-            self.journal(f"dsd-neo refused gain {asking['gain']} dB" + (f" ({why})" if why else "") +
+            self.journal(f"dsd-neo refused gain {asking.gain} dB" + (f" ({why})" if why else "") +
                          f"; gain still {self.guard.gain} dB")
         return bool(took)
 
@@ -1848,6 +1861,13 @@ class Feed:
 #
 # MARK: - dsd-neo
 #
+class ApiPhase(Enum):
+    DISCONNECTED = auto()
+    HANDSHAKING = auto()
+    SUBSCRIBED = auto()
+    CLOSED = auto()
+
+
 class Api:
     """dsd-neo's API (Docs/DMR.md, 5.2): connects to it on 127.0.0.1, retrying while dsd-neo starts, checks it
     speaks protocol 1, subscribes to calls, event rows and readings, and hands each line on as ("api", message), and
@@ -1859,7 +1879,7 @@ class Api:
         self.port = port
         self.deliver = deliver
         self.wait = wait
-        self.sock = None
+        self.phase = ApiPhase.DISCONNECTED
         self.lock = threading.Lock()
         self.next_id = 2
         self.stopped = threading.Event()
@@ -1870,6 +1890,7 @@ class Api:
         self.stopped.set()
         with self.lock:
             sock = self.connection
+            self.phase = ApiPhase.CLOSED
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -1884,12 +1905,12 @@ class Api:
         """Sends a command: its request id, which dsd-neo's answer gives back, or None if it couldn't be sent (the
         connection closed, or not open again yet)."""
         with self.lock:
-            if self.sock is None:
+            if self.phase is not ApiPhase.SUBSCRIBED:
                 return None
             request = {"id": self.next_id, "cmd": cmd} | ({"params": params} if params else {})
             self.next_id += 1
             try:
-                self.sock.sendall((json.dumps(request, separators=(",", ":")) + "\n").encode())
+                self.connection.sendall((json.dumps(request, separators=(",", ":")) + "\n").encode())
                 return request["id"]
             except OSError:
                 return None
@@ -1904,6 +1925,7 @@ class Api:
                         sock.close()
                         return None
                     self.connection = sock
+                    self.phase = ApiPhase.HANDSHAKING
                 return sock
             except OSError:
                 self.stopped.wait(0.2)
@@ -1936,7 +1958,9 @@ class Api:
                     return
                 sock.sendall(b'{"id":1,"cmd":"subscribe","topics":["call","event","metrics"]}\n')
                 with self.lock:
-                    self.sock = sock
+                    if self.phase is ApiPhase.CLOSED:
+                        return
+                    self.phase = ApiPhase.SUBSCRIBED
                 self.deliver("api-open", None)
                 for raw in stream:
                     # (a line costs only itself: one that isn't JSON is passed over, and one that can't be read some
@@ -1958,7 +1982,8 @@ class Api:
                 pass
             finally:
                 with self.lock:
-                    self.sock = None
+                    if self.phase is not ApiPhase.CLOSED:
+                        self.phase = ApiPhase.DISCONNECTED
                     self.connection = None
                 sock.close()
 

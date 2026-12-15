@@ -21,6 +21,9 @@
 #
 # (atc-pi2-dmr.json is atc-pi2 on 30 October 2026, ready for its Nooelec to take the DMR job.)
 #
+from dataclasses import dataclass
+from enum import Enum, auto
+
 import argparse
 import hmac
 import json
@@ -65,22 +68,37 @@ class Refused(Exception):
         self.message = message
 
 
+class ClientPhase(Enum):
+    UNAUTHORIZED = auto()
+    AUTHORIZED = auto()
+    CLOSED = auto()
+
+
 class Client:
     """One connection: its socket, whether it has given the code, and its wrong codes."""
 
     def __init__(self, conn: socket.socket, address):
         self.conn = conn
         self.address = address
-        self.authorized = False
+        self.phase = ClientPhase.UNAUTHORIZED
         self.wrong = 0
         self.lock = threading.Lock()
-        self.closed = False
+
+    @property
+    def authorized(self) -> bool:
+        with self.lock:
+            return self.phase is ClientPhase.AUTHORIZED
+
+    def set_authorized(self, authorized: bool):
+        with self.lock:
+            if self.phase is not ClientPhase.CLOSED:
+                self.phase = ClientPhase.AUTHORIZED if authorized else ClientPhase.UNAUTHORIZED
 
     def send(self, message: dict) -> bool:
         """Sends one line without waiting: a client too far behind to take it whole is let go, and reconnects."""
         data = (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
         with self.lock:
-            if self.closed:
+            if self.phase is ClientPhase.CLOSED:
                 return False
             try:
                 sent = 0
@@ -94,9 +112,9 @@ class Client:
 
     def close(self):
         with self.lock:
-            if self.closed:
+            if self.phase is ClientPhase.CLOSED:
                 return
-            self.closed = True
+            self.phase = ClientPhase.CLOSED
         try:
             self.conn.shutdown(socket.SHUT_RDWR)  # wakes the reading thread
         except OSError:
@@ -374,6 +392,22 @@ def shipped_config() -> str:
 #
 # MARK: - Serving
 #
+@dataclass
+class Listening:
+    request_id: object
+    band: str
+    cancelled: threading.Event
+    progress: float = 0.0
+
+    def status(self) -> dict:
+        return {"op": "listen", "id": self.request_id, "band": self.band, "progress": self.progress}
+
+
+class WritingSerials:
+    def status(self) -> dict:
+        return {"op": "serials"}
+
+
 class Admin:
     """The protocol: clients, requests, the state, and the work (listening, serial numbers) one at a time."""
 
@@ -385,8 +419,7 @@ class Admin:
         self.clients = set()
         self.lock = threading.Lock()  # the clients, the identity, busy
         self.apply_lock = threading.Lock()  # airbear apply takes one request at a time
-        self.busy = None  # {"op": "listen", "id", "band", "progress"} or {"op": "serials"}
-        self.listening = None  # {"id", "cancelled": Event}
+        self.work: Listening | WritingSerials | None = None
         # (on the monotonic clock: NTP may set the receiver's a day at once, and set back, it kept a lockout a day)
         self.wrong_codes = []  # when each wrong code came, from anyone
         self.locked_until = float("-inf")
@@ -463,7 +496,9 @@ class Admin:
     # MARK: State
 
     def current_state(self) -> dict:
-        return receiver.receiver_state(self.hardware.probe, self.identity, self.busy,
+        with self.lock:
+            busy = self.work.status() if self.work else None
+        return receiver.receiver_state(self.hardware.probe, self.identity, busy,
                                        receiver.read_json(receiver.LISTEN_PATH))
 
     @staticmethod
@@ -556,8 +591,9 @@ class Admin:
                 raise Refused("unknown-op", f"This receiver doesn't know {op!r}.")
             if op in NEEDS_CODE and not client.authorized:
                 raise Refused("unauthorized", "This needs the receiver's admin code.")
-            if op in ONE_AT_A_TIME and self.busy:
-                raise Refused("busy", "The receiver is " + ("listening" if self.busy["op"] == "listen" else
+            work = self.work
+            if op in ONE_AT_A_TIME and work:
+                raise Refused("busy", "The receiver is " + ("listening" if isinstance(work, Listening) else
                                                             "writing serial numbers") + "; try again when it's done.")
             reply = handler(client, rid, message)
         except Refused as e:
@@ -588,7 +624,7 @@ class Admin:
                 raise Refused("claimed", "Another device manages this receiver. Enter its admin code.")
             self.identity.update(claimed=True, claimedBy=device, claimedAt=int(time.time()))
             self.save_identity()
-        client.authorized = True
+        client.set_authorized(True)
         log(f"Claimed by {device}")
         self.after(client)
         return {"code": self.identity["code"]}
@@ -609,7 +645,7 @@ class Admin:
                     log(f"{WRONG_CODES_PER_WINDOW} wrong codes in {WRONG_CODE_WINDOW // 60} minutes; refusing every "
                         f"code for {LOCKOUT_SECONDS // 60} minutes")
             raise Refused("bad-code", "That isn't this receiver's admin code.")
-        client.authorized = True
+        client.set_authorized(True)
         if not self.identity.get("claimed"):
             with self.lock:
                 self.identity.update(claimed=True, claimedAt=int(time.time()))
@@ -651,7 +687,7 @@ class Admin:
                 self.save_identity()
                 others = [c for c in self.clients if c is not client]
             for other in others:
-                other.authorized = False
+                other.set_authorized(False)
             log("A new admin code, made in the app; other devices need it now")
             self.after(None, force=True)
         return {"code": self.identity["code"]}
@@ -766,12 +802,11 @@ class Admin:
 
     # MARK: Listening and serial numbers, which take the radio services down while they run
 
-    def start_work(self, busy: dict, listening: dict | None = None):
+    def start_work(self, work: Listening | WritingSerials):
         with self.lock:
-            if self.busy:
+            if self.work:
                 raise Refused("busy", "The receiver is busy; try again when it's done.")
-            self.busy = busy
-            self.listening = listening
+            self.work = work
 
     def finish_work(self, client: Client, reply: dict):
         """Starts the radio services again, then replies and sends the state."""
@@ -779,8 +814,7 @@ class Admin:
         if not result.get("ok"):
             log(f"Couldn't start the radio services again: {result.get('error')}")
         with self.lock:
-            self.busy = None
-            self.listening = None
+            self.work = None
         client.send(reply)
         self.send_state()
 
@@ -806,8 +840,7 @@ class Admin:
             raise Refused("invalid", "There are no dongles to listen on.")
         order = [(band, seconds) for band, seconds in LISTEN_BANDS if band in bands]
         cancelled = threading.Event()
-        self.start_work({"op": "listen", "id": rid, "band": order[0][0], "progress": 0.0},
-                        {"id": rid, "cancelled": cancelled})
+        self.start_work(Listening(rid, order[0][0], cancelled))
         log(f"Listening for {', '.join(role_name(b) for b, _ in order)} on "
             f"{', '.join(dongle_key(d, dongles) for d in chosen)}")
         threading.Thread(target=self._listen, args=(client, rid, order, chosen, dongles, cancelled),
@@ -831,7 +864,8 @@ class Admin:
                 if cancelled.is_set():
                     break
                 with self.lock:
-                    self.busy = dict(self.busy, band=band, progress=round(done / total, 3))
+                    self.work.band = band
+                    self.work.progress = round(done / total, 3)
                 self.send_state()
                 progress = round((done + seconds) / total, 3)
 
@@ -858,10 +892,10 @@ class Admin:
 
     def op_cancel(self, client: Client, rid, message: dict):
         with self.lock:
-            listening = self.listening
-        if not listening or listening["id"] != message.get("of"):
+            listening = self.work
+        if not isinstance(listening, Listening) or listening.request_id != message.get("of"):
             raise Refused("invalid", "That isn't listening now.")
-        listening["cancelled"].set()
+        listening.cancelled.set()
         self.hardware.stop_listening()
         return {}
 
@@ -885,7 +919,7 @@ class Admin:
             raise Refused("invalid", "Say which serial numbers: \"fix\": true, or \"dongles\": {key: serial}.")
         if not serials:
             return {"replug": False}
-        self.start_work({"op": "serials"})
+        self.start_work(WritingSerials())
         log("Serial numbers: " + ", ".join(f"dongle {index} {serial}" for index, serial in serials.items()))
         threading.Thread(target=self._serials, args=(client, rid, serials, dongles), daemon=True).start()
         return None

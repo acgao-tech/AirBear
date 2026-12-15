@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+from enum import Enum, auto
 import json
 import socket
 import threading
@@ -115,23 +116,29 @@ def _peer(target: str | None, group: bool) -> str | None:
     return f"TG {target}" if group else f"ID {target}"
 
 
+class _PartPhase(Enum):
+    RECEIVING = auto()
+    FINISHED = auto()
+
+
 class _Part:
     """One call's lines, by seq. Whole when they run from 0 with no gap and, when the end says a
     length, hold that many blocks (ATCDmrVoiceStore.Part.isWhole)."""
 
     def __init__(self):
         self.lines: dict[int, bytes] = {}
-        self.ended = False
-        self.duration = None
-        self.finished = False
+        self.phase = _PartPhase.RECEIVING
 
     def add(self, seq: int, data: bytes) -> None:
+        if self.phase is _PartPhase.FINISHED:
+            return
         if sum(len(item) for item in self.lines.values()) - len(self.lines.get(seq, b"")) + len(data) > MAX_BLOCKS * ADPCM_BLOCK:
             return
         self.lines[seq] = data
 
-    def whole(self, needs_duration: bool) -> bytes | None:
-        if not self.ended or not self.lines:
+    def finish(self, duration, needs_duration: bool) -> bytes | None:
+        self.phase = _PartPhase.FINISHED
+        if not self.lines:
             return None
         seqs = sorted(self.lines)
         if seqs != list(range(len(seqs))):
@@ -139,9 +146,9 @@ class _Part:
         blob = b"".join(self.lines[i] for i in seqs)
         if not adpcm_ok(blob):
             return None
-        if self.duration is None:
+        if duration is None:
             return None if needs_duration else blob
-        blocks = _blocks_for(self.duration)
+        blocks = _blocks_for(duration)
         if blocks is None or len(blob) // ADPCM_BLOCK != blocks:
             return None
         return blob
@@ -266,12 +273,9 @@ class VoiceSession:
         if call is None or call in self.done:
             return []
         part = self.live.get(call)
-        if part is None or part.finished:
+        if part is None or part.phase is _PartPhase.FINISHED:
             return []
-        part.ended = True
-        part.duration = obj.get("duration")
-        part.finished = True
-        blob = part.whole(True)
+        blob = part.finish(obj.get("duration"), True)
         if blob is None:
             if call not in self.waiting:
                 self.waiting.add(call)
@@ -284,12 +288,9 @@ class VoiceSession:
         if call is None or call in self.done:
             return []
         part = self.recording.get(call)
-        if part is None or part.finished:
+        if part is None or part.phase is _PartPhase.FINISHED:
             return []
-        part.ended = True
-        part.duration = obj.get("duration")
-        part.finished = True
-        blob = part.whole(False)
+        blob = part.finish(obj.get("duration"), False)
         if blob is None:
             return []
         source = _radio_id(obj.get("source"))

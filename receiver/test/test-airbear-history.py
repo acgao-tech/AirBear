@@ -27,7 +27,7 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from receiver_testing import RECEIVER, check, equal, finish  # noqa: E402
+from receiver_testing import RECEIVER, check, equal, existing_fixture, feed_fixture, finish, run  # noqa: E402
 
 sys.path.insert(0, os.path.join(RECEIVER, "root", "usr", "lib", "airbear"))
 import history  # noqa: E402
@@ -36,7 +36,6 @@ from history.codec import Point, decode, encode  # noqa: E402
 from history.recorder import Recorder, Report  # noqa: E402
 from history.voice import LIVE_ON, VoiceSession, adpcm_ok, start_voice  # noqa: E402
 
-FIXTURE = os.path.normpath(os.path.join(RECEIVER, "..", "..", "Tests", "ADSBDepth", "Fixtures", "readsb-atc-pi2.jsonl"))
 METRES = 111_195.0
 
 
@@ -228,7 +227,7 @@ def test_other_feeds():
 
 
 def test_adsb_fixture():
-    with open(FIXTURE, encoding="utf-8") as handle:
+    with open(feed_fixture("ADSBDepth", "readsb-atc-pi2.jsonl"), encoding="utf-8") as handle:
         lines = [line for line in handle if line.strip()]
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "h.sqlite")
@@ -642,7 +641,7 @@ def test_voice_session():
 
 def test_dmr_voice():
     """A fake port 4411: its recording becomes one audio row, codec 2, on the call's event."""
-    fixture = os.path.join(RECEIVER, "test", "dmr-fixtures", "dmr-voice-feed.jsonl")
+    fixture = existing_fixture(os.path.join(RECEIVER, "test", "dmr-fixtures", "dmr-voice-feed.jsonl"))
     audio = None
     with open(fixture, encoding="utf-8") as handle:
         for line in handle:
@@ -815,21 +814,9 @@ def _voice_port(lines: list, hold: threading.Event) -> int:
 
 
 def main() -> int:
-    test_golden()
-    test_round_trip()
-    test_dead_reckoning()
-    test_gap_and_seal_and_resume()
-    test_resume()
-    test_other_feeds()
-    test_adsb_fixture()
-    test_ingest_retention_clock()
-    test_privacy()
-    test_idle_connection()
-    test_api()
-    test_recording_exclusions()
-    test_voice_session()
-    test_dmr_voice()
-    test_voice_attaches_and_expires()
+    run(test_golden, test_round_trip, test_dead_reckoning, test_gap_and_seal_and_resume, test_resume,
+        test_other_feeds, test_adsb_fixture, test_ingest_retention_clock, test_privacy, test_idle_connection,
+        test_api, test_recording_exclusions, test_voice_session, test_dmr_voice, test_voice_attaches_and_expires)
     return finish()
 
 

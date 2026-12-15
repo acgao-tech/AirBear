@@ -251,6 +251,8 @@ their new serials; shutting it down ends the process. Setting `"unplugged": true
   `THIRD_PARTY.md`, `LICENSES/` and `legal/`) and mbelib-neo's (`LICENSES/` and `legal/`) from their tarballs in
   `/usr/share/doc/airbear-receiver/dsd-neo/` and `mbelib-neo/`, beside the copyright file.
 - `install.sh` — the installer people run.
+- `LICENSE` — the MIT License, for AirBear's own code here. The decoders, and AirBear's patches to them, and
+  `station.cfg.in`, which comes from radiosonde_auto_rx, keep the decoders' licenses: see `root/usr/share/doc/airbear-receiver/copyright`.
 - `test/clean-install-test.sh` — the install test below.
 - `test/test-airbear-rid.py`: checks `airbear-rid`'s parsing and feed without radios (below).
 - `test/test-airbear-sonde.py`: checks `airbear-sonde` and the radiosonde settings without a dongle (below).

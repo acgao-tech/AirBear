@@ -17,7 +17,7 @@ import json, math, os, socket, struct, subprocess, sys, threading, time
 bin_path, make_iq = sys.argv[1], sys.argv[2]
 RATE = 2048000
 CENTER = 100000000
-TMP = "/tmp/airbear-pan-test-%d" % os.getpid()
+TMP = os.path.join(os.path.dirname(bin_path), "fixtures")
 os.makedirs(TMP, exist_ok=True)
 
 def fail(msg):

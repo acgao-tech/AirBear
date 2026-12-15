@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -27,6 +28,8 @@ type cosmicAPI struct {
 type apiError struct {
 	Status int
 	Code   string
+	// RetryAfter is how long Cosmic asked the caller to wait (its Retry-After header, in seconds), or zero.
+	RetryAfter time.Duration
 }
 
 func (e *apiError) Error() string { return fmt.Sprintf("Cosmic: %s (HTTP %d)", e.Code, e.Status) }
@@ -83,7 +86,11 @@ func (a *cosmicAPI) call(ctx context.Context, method, path, token string, body, 
 		if len(failure.Error) > 80 {
 			failure.Error = "request refused"
 		}
-		return &apiError{resp.StatusCode, failure.Error}
+		retryAfter := time.Duration(0)
+		if seconds, e := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); e == nil && seconds > 0 {
+			retryAfter = time.Duration(seconds) * time.Second
+		}
+		return &apiError{resp.StatusCode, failure.Error, retryAfter}
 	}
 	if out == nil {
 		return nil

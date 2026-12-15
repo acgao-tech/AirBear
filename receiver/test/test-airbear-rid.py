@@ -21,9 +21,7 @@ import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # (python3 -I leaves the test's directory off the path)
-from receiver_testing import CONF, RECEIVER, check, equal, finish, load, receiver, wait_until  # noqa: E402
-
-FLIGHT = os.path.join(RECEIVER, "..", "..", "Tests", "RemoteID", "Fixtures", "flight.jsonl")
+from receiver_testing import CONF, check, equal, feed_fixture, finish, load, receiver, wait_until  # noqa: E402
 
 rid = load("airbear-rid")
 
@@ -110,7 +108,7 @@ def nan(source, counter, pack, control=0x10, binding=False, matching=b"", srf=b"
 
 
 def flight_lines():
-    with open(FLIGHT) as f:
+    with open(feed_fixture("RemoteID", "flight.jsonl")) as f:
         return [json.loads(line) for line in f if line.strip()]
 
 
