@@ -75,7 +75,7 @@ Comments that mention `Docs/` refer to design notes that are not published.
 
 ### Licenses
 
-AirBear's own receiver code is under the [MIT License](receiver/LICENSE). That includes version 1.13.0, which was published before the license was chosen.
+AirBear's own receiver code is under the [MIT License](receiver/LICENSE).
 
 The decoders are the work of their own authors and keep their own licenses, and so do AirBear's patches to them.
 They include readsb, AIS-catcher, dump978, radiosonde_auto_rx, acarsdec, dumpvdl2 and dsd-neo.
