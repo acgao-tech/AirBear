@@ -1,4 +1,4 @@
-# Context: AirBear
+AirBear: Offline tracking and mapping for ADS-B, APRS and much more.
 
 <img src="assets/airbear-icon.webp" alt="AirBear app icon" width="96" align="right">
 
