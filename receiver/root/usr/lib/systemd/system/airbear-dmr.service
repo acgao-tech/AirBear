@@ -1,0 +1,22 @@
+[Unit]
+Description=AirBear DMR decoder (radios on TCP port 4410, their voice on 4411)
+PartOf=airbear.target
+After=network.target
+
+[Service]
+User=airbear
+ExecStart=/usr/lib/airbear/airbear-dmr
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/airbear /var/lib/airbear
+
+# The calls' voice is kept in memory only, never written to a file, but a Pi swaps (on Pi OS 12, dphys-swapfile, to
+# /var/swap on the SD card), and the kernel may page out any memory to it, the voice's too. This keeps the service out
+# of swap where the kernel's memory controller is on; Raspberry Pi OS's kernel switches it off by default
+# (cgroup_disable=memory), and there systemd accepts the setting and it does nothing.
+MemorySwapMax=0

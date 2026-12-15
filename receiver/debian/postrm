@@ -1,0 +1,34 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|purge)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+            # switch back on the decoder service that installing AirBear switched off
+            if [ -f /var/lib/airbear/switched-off ]; then
+                sort -u /var/lib/airbear/switched-off | while read -r service; do
+                    systemctl enable --now --quiet "$service" || true
+                done
+                rm -f /var/lib/airbear/switched-off
+            fi
+        fi
+        ;;
+esac
+
+if [ "$1" = purge ]; then
+    rm -rf /var/lib/airbear /run/airbear
+    # the file "airbear setup" writes so NetworkManager leaves the Remote ID Wi-Fi adapter alone
+    if [ -f /etc/NetworkManager/conf.d/airbear-rid.conf ]; then
+        rm -f /etc/NetworkManager/conf.d/airbear-rid.conf
+        nmcli general reload conf >/dev/null 2>&1 || true
+    fi
+    if getent passwd airbear >/dev/null; then
+        deluser --quiet --system airbear >/dev/null || true
+    fi
+    if getent group airbear >/dev/null; then
+        delgroup --quiet --system airbear >/dev/null || true
+    fi
+fi
+
+exit 0

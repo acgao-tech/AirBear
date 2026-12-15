@@ -1,0 +1,129 @@
+AirBear's changes to radiosonde_auto_rx 1.9.0, which build-autorx.sh applies with patch -p1 before building.
+The receiver package ships auto_rx with these changes; this file and the unmodified source tarball are its complete
+corresponding source.
+
+- autorx/airbear.py (new), autorx/config.py, auto_rx.py: an exporter that sends every field of each telemetry frame,
+  as one line of JSON, to a local UDP port named by [airbear] udp_port in station.cfg (airbear-sonde listens on
+  127.0.0.1:4031 and passes the lines on to the app on TCP port 4030). auto_rx's own payload summary output carries
+  only some of the fields.
+- auto_rx.py, autorx/utils.py: no request to GitHub for the latest version, at startup or from the web page. Nothing
+  leaves the receiver unless the person shares with SondeHub.
+
+diff -ruN a/auto_rx/auto_rx.py b/auto_rx/auto_rx.py
+--- a/auto_rx/auto_rx.py
++++ b/auto_rx/auto_rx.py
+@@ -40,6 +40,7 @@
+ from autorx.email_notification import EmailNotification
+ from autorx.aprs import APRSUploader
+ from autorx.ozimux import OziUploader
++from autorx.airbear import AirBearExporter
+ from autorx.sondehub import SondehubUploader
+ from autorx.rotator import Rotator
+ from autorx.utils import (
+@@ -1051,6 +1052,12 @@
+         exporter_objects.append(_ozimux)
+         exporter_functions.append(_ozimux.add)
+ 
++    # AirBear: every field of each frame, as JSON over UDP to the airbear-sonde service
++    if config["airbear_port"]:
++        _airbear = AirBearExporter(port=config["airbear_port"])
++        exporter_objects.append(_airbear)
++        exporter_functions.append(_airbear.add)
++
+     # Rotator
+     if config["rotator_enabled"]:
+         _rotator = Rotator(
+@@ -1111,7 +1118,8 @@
+             callback=station_position_update,
+         )
+ 
+-    version_startup_check()
++    # AirBear: no request to GitHub for the latest version; the receiver package says which version it ships.
++    logging.info(f"Version - Local Version: {autorx.__version__}")
+ 
+     # Note the start time.
+     _start_time = time.time()
+diff -ruN a/auto_rx/autorx/airbear.py b/auto_rx/autorx/airbear.py
+--- /dev/null
++++ b/auto_rx/autorx/airbear.py
+@@ -0,0 +1,44 @@
++#!/usr/bin/env python
++#
++#   radiosonde_auto_rx - AirBear Exporter
++#
++#   Added by AirBear (https://acgao.com/airbear-setup/). Released under GNU GPL v3 or later, as auto_rx is.
++#
++#   Sends each telemetry dictionary, complete, as one line of JSON in a UDP datagram to a local port, where the
++#   AirBear receiver's airbear-sonde service passes it on to the app. The payload summary output (ozimux.py) carries
++#   only a fixed set of fields; this carries every one the decoder and auto_rx produced.
++#
++
++import json
++import logging
++import socket
++
++
++class AirBearExporter(object):
++    """ Push every field of each telemetry frame to a local UDP port, as one line of JSON. """
++
++    def __init__(self, port, host="127.0.0.1"):
++        self.address = (host, int(port))
++        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++        logging.info("AirBear - Sending telemetry to UDP %s:%d" % self.address)
++
++    def add(self, telemetry):
++        """ Send one frame. datetime_dt is the same instant as datetime, as a Python datetime, so it's left out;
++        anything else JSON can't hold is sent as text. """
++        _line = json.dumps(
++            {k: v for k, v in telemetry.items() if k != "datetime_dt"}, default=str
++        )
++        try:
++            self.socket.sendto(_line.encode("utf-8"), self.address)
++        except Exception as e:
++            logging.debug("AirBear - Could not send telemetry: %s" % str(e))
++
++    def update_station_position(self, lat, lon, alt):
++        """ Called when the station's GPS position changes; not needed here. """
++        pass
++
++    def close(self):
++        try:
++            self.socket.close()
++        except Exception:
++            pass
+diff -ruN a/auto_rx/autorx/config.py b/auto_rx/autorx/config.py
+--- a/auto_rx/autorx/config.py
++++ b/auto_rx/autorx/config.py
+@@ -156,6 +156,8 @@
+         "payload_summary_enabled": False,
+         "payload_summary_host": "<broadcast>",
+         "payload_summary_port": 55672,
++        # AirBear exporter (UDP port, 0 for none)
++        "airbear_port": 0,
+         # Debugging settings
+         "save_detection_audio": False,
+         "save_decode_audio": False,
+@@ -345,6 +347,10 @@
+         auto_rx_config["payload_summary_port"] = config.getint(
+             "oziplotter", "payload_summary_port"
+         )
++
++        # AirBear exporter
++        if config.has_option("airbear", "udp_port"):
++            auto_rx_config["airbear_port"] = config.getint("airbear", "udp_port")
+ 
+         # Advanced Settings
+         auto_rx_config["search_step"] = config.getfloat("advanced", "search_step")
+diff -ruN a/auto_rx/autorx/utils.py b/auto_rx/autorx/utils.py
+--- a/auto_rx/autorx/utils.py
++++ b/auto_rx/autorx/utils.py
+@@ -114,6 +114,9 @@
+         there is an update available. Returns 'Unknown' if the version could not be determined.
+     """
+ 
++    # AirBear: no request to GitHub, here or from the web page's version check.
++    return "Unknown"
++
+     # Grab the current versions
+     _main_branch_version = get_autorx_version(AUTORX_MAIN_VERSION_URL)
+     _testing_branch_version = get_autorx_version(AUTORX_TESTING_VERSION_URL)

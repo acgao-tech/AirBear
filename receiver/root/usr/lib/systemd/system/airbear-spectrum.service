@@ -1,0 +1,21 @@
+[Unit]
+Description=AirBear spectrum (a window on TCP port 4420, its audio on 4421)
+PartOf=airbear.target
+After=network.target
+
+[Service]
+User=airbear
+ExecStart=/usr/lib/airbear/airbear-spectrum
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/airbear /var/lib/airbear
+
+# What was played is kept in memory only, never written to a file, but a Pi swaps, and the kernel may page any of it
+# out. This keeps the service out of swap where the kernel's memory controller is on; Raspberry Pi OS's kernel
+# switches it off by default (cgroup_disable=memory), and there systemd accepts the setting and it does nothing.
+MemorySwapMax=0

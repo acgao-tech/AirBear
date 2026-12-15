@@ -1,0 +1,35 @@
+#!/bin/sh
+#
+# VDL Mode 2: runs dumpvdl2, the VDL2 decoder that comes with AirBear (with libacars for the ADS-C, CPDLC and other
+# messages ACARS carries), on the VDL2 dongle, on the channels in VDL2_FREQUENCIES (136.975 MHz and North America's
+# by default), at VDL2_GAIN. It sends each frame, every layer decoded, as one line of JSON to airbear-datalink on UDP
+# 127.0.0.1:15555, which serves them to the app on TCP port 15555: dumpvdl2 writes to files, UDP or ZeroMQ, but
+# can't serve TCP.
+#
+# "airbear dongle vdl2 index" waits for the dongle, so a missing one doesn't restart this service over and over. If
+# the dongle goes away while running, dumpvdl2 exits, systemd starts this again, and it waits again.
+#
+set -eu
+
+INDEX=$(airbear dongle vdl2 index)
+if [ "$INDEX" = none ]; then
+  echo "VDL2 is switched off (VDL2_DONGLE=none in /etc/airbear/airbear.conf)"
+  exec sleep infinity
+fi
+
+# "--gain 40 136975000 136650000 136700000 136800000": the gain (left out for automatic) and the channels in Hz
+TUNING=$(airbear tuning vdl2)
+# the dongle's frequency error in ppm (measured the first time it's used: see "Frequency correction" in
+# airbear_receiver.py); 25 kHz channels at 136 MHz need it
+PPM=$(airbear correction vdl2)
+CORRECTION=""
+if [ "$PPM" != 0 ]; then
+  CORRECTION="--correction $PPM"
+fi
+echo "Decoding VDL2 from dongle $INDEX: $TUNING${CORRECTION:+ (correcting $PPM ppm)}"
+
+# Every message, link management and ATN frames included (the app hides those at first). Nothing goes anywhere but
+# airbear-datalink: this build has no StatsD or ZeroMQ, and no community feed.
+# shellcheck disable=SC2086
+exec /usr/lib/airbear/dumpvdl2 --station-id "$(hostname)" --output decoded:json:udp:address=127.0.0.1,port=15555 \
+  --rtlsdr "$INDEX" $CORRECTION $TUNING

@@ -1,0 +1,21 @@
+{
+  "description": "A spectrum dongle chosen, not listened for. The spare stick is on the spectrum job at 98.500 MHz; listening does not probe that role, and an upgrade does not hand it a spare that already had a job.",
+  "receiver": {"name": "atc-pi2", "addresses": ["192.168.1.20"], "id": "3b8e5d21-7c4a-4f19-a6d2-58e0c9b1f437"},
+  "admin": {"code": "SPEC-K7QF", "claimed": true, "claimedBy": "Owner's iPhone"},
+  "conf": {"FREQUENCY_CORRECTION": "off", "SPECTRUM_DONGLE": "SPEC1", "SPECTRUM_CENTER": "98.500M",
+           "SPECTRUM_GAIN": "auto"},
+  "dongles": [
+    {"index": 0, "serial": "SPEC1", "name": "Realtek, RTL2838UHIDIR", "usb": "1-1",
+     "hears": {"adsb": 0, "uat": 0, "vdl2": 0, "acars": 0, "ais": 0, "aprs": 0}},
+    {"index": 1, "serial": "RTLADSB1", "name": "Realtek, RTL2838UHIDIR", "usb": "1-2",
+     "hears": {"adsb": 120, "uat": 0, "vdl2": 0, "acars": 0, "ais": 0, "aprs": 0}}
+  ],
+  "remembered": {"roles": {"SPEC1": "spectrum", "RTLADSB1": "adsb"}, "how": "chosen",
+                 "hows": {"SPEC1": "chosen", "RTLADSB1": "chosen"}},
+  "clients": {"30047": 1, "4420": 1},
+  "status": {
+    "spectrum": {"startedAgo": 600, "clients": 1, "audioClients": 0, "center": 98500000, "rate": 2048000,
+                 "gain": "auto", "gainNow": 8, "ppm": 0, "mode": "wfm", "vfo": 98500000, "open": false, "clip": 0.0,
+                 "decoder": null}
+  }
+}

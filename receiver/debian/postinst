@@ -1,0 +1,45 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    # The services run as their own user: not root, and not the person's login.
+    if ! getent passwd airbear >/dev/null; then
+        adduser --system --group --home /var/lib/airbear --no-create-home --quiet airbear
+    fi
+    # RTL-SDR dongles (plugdev), USB GPSs (dialout) and Bluetooth
+    for group in plugdev dialout bluetooth; do
+        if getent group "$group" >/dev/null && ! id -nG airbear | grep -qw "$group"; then
+            adduser --quiet airbear "$group" >/dev/null
+        fi
+    done
+    mkdir -p /var/lib/airbear
+    chown airbear:airbear /var/lib/airbear
+
+    # 1.7.0 offers a spare dongle to ACARS and VDL2 before UAT and Sonde. A dongle that had its role only by being the
+    # one left over keeps that role (anything setup, listening, a serial number or airbear.conf placed is unchanged).
+    if [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt 1.7.0; then
+        airbear keep-spare-roles || true
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        # Another ADS-B or UAT decoder already running (a PiAware install, say) would hold the dongle and ports
+        # 30003, 30978 and 30979, and AirBear runs its own, so that decoder's service is switched off. Removing
+        # AirBear switches it back on. (PiAware's skyaware978 only reads port 30978, so it can stay.)
+        for service in readsb.service dump1090-fa.service dump1090-mutability.service dump978-fa.service; do
+            # (dump1090-mutability's old-style service is "active (exited)" when configured not to run)
+            if [ "$(systemctl show --property=SubState --value "$service" 2>/dev/null)" = running ]; then
+                echo "AirBear runs its own decoders; switching off $service"
+                echo "$service" >> /var/lib/airbear/switched-off
+                systemctl disable --now --quiet "$service" || true
+            fi
+        done
+
+        systemd-tmpfiles --create /usr/lib/tmpfiles.d/airbear.conf
+        systemctl daemon-reload
+        systemctl enable --quiet airbear.target
+        # starts the services, or restarts them after an upgrade
+        systemctl restart airbear.target
+    fi
+fi
+
+exit 0

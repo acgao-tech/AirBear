@@ -1,0 +1,7 @@
+[Unit]
+Description=AirBear power-off requests from the app (see ALLOW_SHUTDOWN in /etc/airbear/airbear.conf)
+PartOf=airbear.target
+
+[Path]
+PathExists=/run/airbear/poweroff
+Unit=airbear-poweroff.service

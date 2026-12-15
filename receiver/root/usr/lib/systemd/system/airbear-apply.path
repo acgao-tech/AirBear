@@ -1,0 +1,7 @@
+[Unit]
+Description=AirBear requests from airbear-admin for what needs root (airbear.conf, the services, restarting)
+PartOf=airbear.target
+
+[Path]
+PathExists=/run/airbear/apply.json
+Unit=airbear-apply.service

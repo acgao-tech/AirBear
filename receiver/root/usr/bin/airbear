@@ -1,0 +1,12 @@
+#!/usr/bin/python3
+#
+# The AirBear receiver's command: airbear status, airbear setup, ... (airbear help)
+#
+import sys
+
+sys.dont_write_bytecode = True  # nothing outside the package's own files
+sys.path.insert(0, "/usr/lib/airbear")
+
+from airbear_receiver import main
+
+sys.exit(main())

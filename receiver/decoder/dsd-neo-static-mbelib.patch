@@ -1,0 +1,16 @@
+dsd-neo links mbelib-neo's static library only when it builds for Android, and its shared library everywhere else.
+This makes it take the static one whenever mbelib-neo's package has it, so the vocoder is inside the dsd-neo binary
+(as libacars is inside acarsdec and dumpvdl2) and the package installs no libmbe-neo.so beside it.
+build-dsd-neo.sh applies this with patch -p1 before building.
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -611,7 +611,7 @@
+ # the component notices and unresolved licensing disclosures shipped with DSD.
+ set(_DSD_MBE_REQUIRED_VERSION 2.6)
+ find_package(mbe-neo ${_DSD_MBE_REQUIRED_VERSION} CONFIG REQUIRED)
+-if(ANDROID AND TARGET mbe_neo::mbe_static)
++if(TARGET mbe_neo::mbe_static)
+     # Every shared library an Android app uses has to be bundled into the APK
+     # and loaded by name; link mbe-neo statically so there is one less.
+     set(MBE_LINK_TARGET mbe_neo::mbe_static)

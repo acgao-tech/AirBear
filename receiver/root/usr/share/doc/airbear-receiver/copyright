@@ -1,0 +1,552 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: airbear-receiver
+Source: https://acgao.com/airbear-setup/
+Comment: The decoders in usr/lib/airbear are built from the source tarballs named below by the scripts published
+ next to this package with them (build-readsb.sh, build-aiscatcher.sh, build-dump978.sh, build-autorx.sh,
+ build-acarsdec.sh, build-dumpvdl2.sh and build-dsd-neo.sh, and build-libacars.sh and build-mbelib-neo.sh for the
+ libraries linked into them), with AirBear's patches to them (dump978-std-regex.patch, auto_rx-airbear.patch and
+ dsd-neo-static-mbelib.patch). airbear-pan is AirBear's own program, built from airbear-pan.c by build-pan.sh,
+ and linked against Debian's librtlsdr.
+
+Files: *
+Copyright: 2025-2026 ACGAO
+License: All rights reserved.
+
+Files: usr/lib/airbear/airbear-pan
+Copyright: 2026 ACGAO
+License: All rights reserved.
+ airbear-pan, the program airbear-spectrum runs. It opens one RTL-SDR, computes the spectrum and demodulates.
+ Built from airbear-pan.c, published next to this package, by build-pan.sh. It links Debian's librtlsdr
+ (the librtlsdr0 this package depends on), which brings libusb and libudev.
+
+Files: usr/lib/airbear/airbear-remote
+Copyright: 2026 ACGAO
+License: All rights reserved.
+ The Go runtime and the linked dependencies retain their own licenses.
+ Their notices are installed in remote-licenses.txt beside this file.
+ The source and locked Go module are published in airbear-remote-source.tar.xz.
+
+Files: usr/lib/airbear/readsb
+Copyright: readsb and dump1090 contributors (https://github.com/wiedehopf/readsb)
+License: GPL-3+
+ readsb @READSB_VERSION@, built with RTL-SDR support. The source it was built from is published next to
+ this package as readsb-@READSB_VERSION@.tar.gz, and at
+ https://github.com/wiedehopf/readsb/releases/tag/v@READSB_VERSION@
+ .
+ On Debian systems, the complete text of the GNU General Public License version 3 is in
+ /usr/share/common-licenses/GPL-3.
+
+Files: usr/lib/airbear/AIS-catcher
+Copyright: 2021-2026 jvde-github (https://github.com/jvde-github/AIS-catcher)
+License: GPL-3+
+ AIS-catcher @AISCATCHER_VERSION@, built with RTL-SDR support. The source it was built from is published next
+ to this package as AIS-catcher-@AISCATCHER_VERSION@.tar.gz, and at
+ https://github.com/jvde-github/AIS-catcher/releases/tag/v@AISCATCHER_VERSION@
+ .
+ On Debian systems, the complete text of the GNU General Public License version 3 is in
+ /usr/share/common-licenses/GPL-3.
+
+Files: usr/lib/airbear/dump978-fa
+Copyright: 2015 Oliver Jowett <oliver@mutability.co.uk>
+           2019 FlightAware LLC (https://github.com/flightaware/dump978)
+License: BSD-2-Clause
+ dump978-fa @DUMP978_VERSION@, built with SoapySDR support. The source it was built from is published next to
+ this package as dump978-fa-@DUMP978_VERSION@.tar.gz, and at
+ https://github.com/flightaware/dump978/releases/tag/v@DUMP978_VERSION@
+ .
+ Modified: dump978_main.cc uses std::regex in place of boost::regex to read its [host:]port options (the patch
+ is published next to this package as dump978-std-regex.patch). Boost 1.74 (Boost Software License 1.0) is linked
+ in statically.
+ .
+ Copyright 2015, Oliver Jowett <oliver@mutability.co.uk>
+ Copyright (c) 2019, FlightAware LLC.
+ All rights reserved.
+ .
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are met:
+ .
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+ .
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Files: usr/lib/airbear/dump978-fa (its Reed-Solomon decoder, libs/fec)
+Copyright: 2002-2006 Phil Karn, KA9Q
+License: LGPL-2
+ Compiled into dump978-fa. The complete source, including this library, is published next to this package as
+ dump978-fa-@DUMP978_VERSION@.tar.gz.
+ .
+ On Debian systems, the complete text of the GNU Library General Public License version 2 is in
+ /usr/share/common-licenses/LGPL-2.
+
+Files: usr/lib/airbear/dump978-fa (JSON for Modern C++, libs/json.hpp)
+Copyright: 2013-2018 Niels Lohmann <http://nlohmann.me>
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+
+Files: usr/lib/airbear/auto_rx/*
+Copyright: 2018-2026 Mark Jessop and the radiosonde_auto_rx contributors
+           (https://github.com/projecthorus/radiosonde_auto_rx)
+License: GPL-3+
+ radiosonde_auto_rx @AUTORX_VERSION@: the Python program (auto_rx.py and autorx/) and its decoders, built from
+ one source tree. The source it was built from is published next to this package as
+ radiosonde_auto_rx-@AUTORX_VERSION@.tar.gz, with AirBear's changes to it as auto_rx-airbear.patch, and at
+ https://github.com/projecthorus/radiosonde_auto_rx/releases/tag/v@AUTORX_VERSION@
+ .
+ Modified: autorx/airbear.py (new), autorx/config.py and auto_rx.py add an exporter that sends every field of
+ each frame to airbear-sonde over UDP; auto_rx.py and autorx/utils.py no longer ask GitHub for the latest
+ version (auto_rx-airbear.patch).
+ .
+ On Debian systems, the complete text of the GNU General Public License version 3 is in
+ /usr/share/common-licenses/GPL-3.
+
+Files: usr/lib/airbear/auto_rx/rs41mod usr/lib/airbear/auto_rx/rs92mod usr/lib/airbear/auto_rx/dfm09mod
+ usr/lib/airbear/auto_rx/m10m20mod usr/lib/airbear/auto_rx/lms6Xmod usr/lib/airbear/auto_rx/meisei100mod
+ usr/lib/airbear/auto_rx/imet54mod usr/lib/airbear/auto_rx/mp3h1mod usr/lib/airbear/auto_rx/mts01mod
+ usr/lib/airbear/auto_rx/cf06ht03mod usr/lib/airbear/auto_rx/iq_dec usr/lib/airbear/auto_rx/dft_detect
+ usr/lib/airbear/auto_rx/imet4iq usr/lib/airbear/auto_rx/c50iq usr/lib/airbear/auto_rx/mk2a1680mod
+ usr/lib/airbear/auto_rx/weathex301d usr/lib/airbear/auto_rx/rd94rd41drop
+Copyright: zilog80 (https://github.com/rs1729/RS) and the radiosonde_auto_rx contributors
+License: GPL-3
+ The radiosonde decoders, from rs1729/RS as radiosonde_auto_rx carries and builds them (in its demod/mod,
+ scan, imet, c50, mk2a, weathex and dropsonde folders). dft_detect is linked with Debian's FFTW
+ (libfftw3-single3).
+ .
+ On Debian systems, the complete text of the GNU General Public License version 3 is in
+ /usr/share/common-licenses/GPL-3.
+
+Files: usr/lib/airbear/auto_rx/fsk_demod
+Copyright: 2016-2020 David Rowe, Brady O'Brien (codec2)
+License: LGPL-2.1
+ The FSK demodulator from codec2, as radiosonde_auto_rx carries it (its utils folder).
+ .
+ On Debian systems, the complete text of the GNU Lesser General Public License version 2.1 is in
+ /usr/share/common-licenses/LGPL-2.1.
+
+Files: usr/lib/airbear/auto_rx/fsk_demod (Kiss FFT, utils/kiss_fft.c)
+Copyright: 2003-2010 Mark Borgerding
+License: BSD-3-Clause
+ Redistribution and use in source and binary forms, with or without modification, are permitted provided that
+ the following conditions are met:
+ .
+ * Redistributions of source code must retain the above copyright notice, this list of conditions and the
+   following disclaimer.
+ * Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+   following disclaimer in the documentation and/or other materials provided with the distribution.
+ * Neither the author nor the names of any contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED
+ WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+ PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY
+ DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+ OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Files: usr/lib/airbear/auto_rx/autorx/static/*
+Copyright: their authors, as each file's header says
+License: various permissive licences
+ The libraries auto_rx's web page loads, unmodified: Leaflet 1.7.1 (BSD-2-Clause, Vladimir Agafonkin and
+ CloudMade), MapLibre GL JS 5.24.0 (BSD-3-Clause), jQuery 3.6.0 (MIT, OpenJS Foundation), Socket.IO 4.0.0 (MIT,
+ Guillermo Rauch), C3.js 0.7.20 (MIT, the C3 team), D3 3.5.3 and 5.16.0 (BSD-3-Clause, Mike Bostock), Tabulator
+ 6.3.0 (MIT, Oliver Folkerd), leaflet-providers (BSD-2-Clause), Leaflet.fullscreen and maplibre-gl-leaflet (ISC),
+ and Leaflet.TileLayer.NoGap, Leaflet.EdgeBuffer, SkewT 1.1.0 (David Félix) and a fontello icon font, each under
+ the licence its authors publish it with. The web page listens on 127.0.0.1 only.
+
+Files: usr/lib/airbear/acarsdec
+Copyright: 2007-2022, 2025 Thierry Leconte
+           2024-2026 Thibaut Varène (https://github.com/f00b4r0/acarsdec)
+License: GPL-2
+ acarsdec @ACARSDEC_VERSION@, built with RTL-SDR input, JSON output (Debian's cJSON, libcjson1) and libacars. The
+ source it was built from is published next to this package as acarsdec-@ACARSDEC_VERSION@.tar.gz, and at
+ https://github.com/f00b4r0/acarsdec/releases/tag/v@ACARSDEC_VERSION@
+ .
+ The project is licensed under the GNU General Public License version 2 (its LICENSE.md); most of its source files
+ carry the GNU Library General Public License version 2 notice.
+ .
+ On Debian systems, the complete text of the GNU General Public License version 2 is in
+ /usr/share/common-licenses/GPL-2, and of the GNU Library General Public License version 2 in
+ /usr/share/common-licenses/LGPL-2.
+
+Files: usr/lib/airbear/dumpvdl2
+Copyright: 2017-2026 Tomasz Lemiech (https://github.com/szpajder/dumpvdl2)
+License: GPL-3+
+ dumpvdl2 @DUMPVDL2_VERSION@, built with RTL-SDR input and libacars, without ZeroMQ, StatsD, SQLite or the binary
+ format. The source it was built from is published next to this package as dumpvdl2-@DUMPVDL2_VERSION@.tar.gz, and
+ at https://github.com/szpajder/dumpvdl2/releases/tag/v@DUMPVDL2_VERSION@
+ .
+ It includes Phil Karn's Reed-Solomon decoder (src/libfec, 2002-2003 Phil Karn, KA9Q, LGPL) and the asn1c runtime
+ (src/asn1, 2003-2014 Lev Walkin, BSD-2-Clause, text below).
+ .
+ On Debian systems, the complete text of the GNU General Public License version 3 is in
+ /usr/share/common-licenses/GPL-3, and of the GNU Library General Public License version 2 in
+ /usr/share/common-licenses/LGPL-2.
+
+Files: usr/lib/airbear/acarsdec (libacars) usr/lib/airbear/dumpvdl2 (libacars)
+Copyright: 2018-2025 Tomasz Lemiech (https://github.com/szpajder/libacars)
+License: Expat
+ libacars @LIBACARS_VERSION@, linked statically into both decoders, built with zlib and jansson (Debian's zlib1g
+ and libjansson4) and without libxml2. The source it was built from is published next to this package as
+ libacars-@LIBACARS_VERSION@.tar.gz, and at https://github.com/szpajder/libacars/releases/tag/v@LIBACARS_VERSION@
+ It includes the asn1c runtime (libacars/asn1, 2003-2014 Lev Walkin, BSD-2-Clause, text below).
+ .
+ MIT License
+ .
+ Copyright (c) 2018-2023 Tomasz Lemiech
+ .
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+
+Files: usr/lib/airbear/acarsdec (the asn1c runtime) usr/lib/airbear/dumpvdl2 (the asn1c runtime)
+Copyright: 2003-2014 Lev Walkin <vlm@lionet.info>
+License: BSD-2-Clause
+ Redistribution and use in source and binary forms, with or without modification, are permitted provided that
+ the following conditions are met:
+ .
+ 1. Redistributions of source code must retain the above copyright notice, this list of conditions and the
+    following disclaimer.
+ 2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+    following disclaimer in the documentation and/or other materials provided with the distribution.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+ INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ DISCLAIMED. IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Files: usr/lib/airbear/dsd-neo
+Copyright: the DSD-neo contributors (https://github.com/arancormonk/dsd-neo); 2010 DSD Author
+License: NOASSERTION (DSD-neo's own code GPL-3+, the original DSD's ISC, and the parts in the stanzas below)
+ dsd-neo @DSDNEO_VERSION@, built with its RTL-SDR input only (no SoapySDR, Airspy, terminal interface, sound,
+ codec2, libcurl or expat) and with mbelib-neo, PFFFT and TETRA_crypto linked in (each below), AirBear's
+ dsd-neo-static-mbelib.patch linking mbelib-neo's static library rather than its shared one. The source it was built
+ from is published next to this package as dsd-neo-@DSDNEO_VERSION@.tar.gz, with the patch, and at
+ https://github.com/arancormonk/dsd-neo/releases/tag/v@DSDNEO_VERSION@
+ .
+ Its COPYRIGHT says: "DSD-neo project contributions are licensed under the GNU General Public License v3.0 or
+ later. See LICENSE for the full text. This does not establish permission for every incorporated component;
+ unresolved findings are recorded in legal/status.md." Its licensing review, legal/status.md, says: "The project
+ grants GPL-3.0-or-later for its contributions; that grant does not establish permission for every incorporated
+ component, recording or patent. Aggregate license conclusions remain `NOASSERTION`." The findings it leaves open
+ are BCH-NONCOMMERCIAL (the EDACS BCH code, below), GOLAY-PERMISSION, MIXED-PROVENANCE, MBELIB-ETSI (mbelib-neo's
+ ETSI tables, below), FIXTURE-PERMISSION, CORRESPONDING-SOURCE and RUNTIME-NOTICES, each described there.
+ .
+ DSD-neo's COPYRIGHT and THIRD_PARTY.md, the full texts of the notices it keeps (LICENSES/) and its licensing review
+ (legal/) are installed in /usr/share/doc/airbear-receiver/dsd-neo/, and mbelib-neo's notices and review in
+ /usr/share/doc/airbear-receiver/mbelib-neo/.
+ .
+ Portions from the original DSD keep their ISC notice:
+ .
+ Copyright (C) 2010 DSD Author
+ GPG Key ID: 0x3F1D7FD0 (74EF 430D F7F2 0A48 FCE6  F630 FAA2 635D 3F1D 7FD0)
+ .
+ Permission to use, copy, modify, and/or distribute this software for any
+ purpose with or without fee is hereby granted, provided that the above
+ copyright notice and this permission notice appear in all copies.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS" AND ISC DISCLAIMS ALL WARRANTIES WITH
+ REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+ AND FITNESS.  IN NO EVENT SHALL ISC BE LIABLE FOR ANY SPECIAL, DIRECT,
+ INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+ LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
+ OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+ PERFORMANCE OF THIS SOFTWARE.
+ .
+ On Debian systems, the complete text of the GNU General Public License version 3 is in
+ /usr/share/common-licenses/GPL-3.
+
+Files: usr/lib/airbear/dsd-neo (ezpwd Reed-Solomon, src/third_party/ezpwd)
+Copyright: 2014 Hard Consulting Corporation
+License: GPL-3+ and LGPL-2.1+
+ ezpwd Reed-Solomon is GPL-3.0-or-later; its rs_base is redistributed under the LGPL 2.1 or later, whatever the
+ overall licensing terms. On Debian systems, the complete text of the GNU Lesser General Public License version 2.1
+ is in /usr/share/common-licenses/LGPL-2.1.
+
+Files: usr/lib/airbear/dsd-neo (Tiny AES, src/crypto/crypt-aes.c)
+Copyright: kokke (https://github.com/kokke/tiny-AES-c)
+License: Unlicense
+ Released into the public domain under the Unlicense (https://unlicense.org).
+
+Files: usr/lib/airbear/dsd-neo (its rigctl client, src/io/control/dsd_rigctl.c: portions from gqrx-scanner)
+Copyright: 2017 neural75 (https://github.com/neural75/gqrx-scanner)
+License: Expat
+ dsd-neo keeps gqrx-scanner's licence for these portions as LICENSES/gqrx-scanner-MIT.txt, word for word:
+ .
+ MIT License
+ .
+ Copyright (c) 2017 neural75
+ .
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+
+Files: usr/lib/airbear/dsd-neo (Reed-Solomon, include/dsd-neo/fec/ReedSolomon.hpp, and portions of the EDACS BCH code,
+ src/protocol/edacs/edacs-bch3.c)
+Copyright: 1989-1991 Simon Rockliff, University of Adelaide
+License: LicenseRef-Simon-Rockliff
+ From Simon Rockliff's Reed-Solomon encoder and decoder, rs.c (www.eccpage.com). dsd-neo keeps his notice as
+ LICENSES/LicenseRef-Simon-Rockliff.txt, word for word:
+ .
+ Notice
+  --------
+  This program may be freely modified and/or given to whoever wants it.
+  A condition of such distribution is that the author's contribution be
+  acknowledged by his name being left in the comments heading the program,
+  however no responsibility is accepted for any financial or other loss which
+  may result from some unforseen errors or malfunctioning of the program
+  during use.
+  Simon Rockliff, 26th June 1991
+
+Files: usr/lib/airbear/dsd-neo (the EDACS BCH code, src/protocol/edacs/edacs-bch3.c)
+Copyright: 1994-1997 Robert Morelos-Zaragoza
+License: LicenseRef-BCH3-Noncommercial
+ Robert Morelos-Zaragoza's encoder and decoder for binary BCH codes, version 3.1, as EDACS-FM and DSD-FME adapted
+ it; dsd-neo's EDACS decoder uses it. Its notice makes it "free for non-commercial purposes" and asks for "my
+ written permission" for commercial ones; dsd-neo's licensing review (BCH-NONCOMMERCIAL in legal/status.md) records
+ that as an express restriction, with permission and GPL compatibility unresolved. dsd-neo keeps the notice as
+ LICENSES/LicenseRef-BCH3-Noncommercial.txt, word for word:
+ .
+ File:    bch3.h
+ Title:   Encoder/decoder for binary BCH codes in C (Version 3.1)
+ Author:  Robert Morelos-Zaragoza
+ Date:    August 1994-June 13, 1997
+ Mod:     December 14, 2021, for EDACS-FM BCH Polynomial Error Generation and Detection
+ Mod2:    October 2022, for DSD-FME port of EDACS-FM
+ Source:  www.eccpage.com
+ .
+ ===============  Encoder/Decoder for binary BCH codes in C =================
+ .
+ Version 1:   Original program. The user provides the generator polynomial
+              of the code (cumbersome!).
+ Version 2:   Computes the generator polynomial of the code.
+ Version 3:   No need to input the coefficients of a primitive polynomial of
+              degree m, used to construct the Galois Field GF(2**m). The
+              program now works for any binary BCH code of length such that:
+              2**(m-1) - 1 < length <= 2**m - 1
+ .
+ Note:        You may have to change the size of the arrays to make it work.
+ .
+ The encoding and decoding methods used in this program are based on the
+ book "Error Control Coding: Fundamentals and Applications", by Lin and
+ Costello, Prentice Hall, 1983.
+ .
+ Thanks to Patrick Boyle (pboyle@era.com) for his observation that 'bch2.c'
+ did not work for lengths other than 2**m-1 which led to this new version.
+ Portions of this program are from 'rs.c', a Reed-Solomon encoder/decoder
+ in C, written by Simon Rockliff (simon@augean.ua.oz.au) on 21/9/89. The
+ previous version of the BCH encoder/decoder in C, 'bch2.c', was written by
+ Robert Morelos-Zaragoza (robert@spectra.eng.hawaii.edu) on 5/19/92.
+ .
+ NOTE:
+          The author is not responsible for any malfunctioning of
+          this program, nor for any damage caused by it. Please include the
+          original program along with these comments in any redistribution.
+ .
+  For more information, suggestions, or other ideas on implementing error
+  correcting codes, please contact me at:
+ .
+                           Robert Morelos-Zaragoza
+                           5120 Woodway, Suite 7036
+                           Houston, Texas 77056
+ .
+                    email: r.morelos-zaragoza@ieee.org
+ .
+ COPYRIGHT NOTICE: This computer program is free for non-commercial purposes.
+ You may implement this program for any non-commercial application. You may
+ also implement this program for commercial purposes, provided that you
+ obtain my written permission. Any modification of this program is covered
+ by this copyright.
+ .
+ == Copyright (c) 1994-7,  Robert Morelos-Zaragoza. All rights reserved.  ==
+ .
+ m = order of the Galois field GF(2**m)
+ n = 2**m - 1 = size of the multiplicative group of GF(2**m)
+ length = length of the BCH code
+ t = error correcting capability (max. no. of errors the code corrects)
+ d = 2*t + 1 = designed min. distance = no. of consecutive roots of g(x) + 1
+ k = n - deg(g(x)) = dimension (no. of information bits/codeword) of the code
+ p[] = coefficients of a primitive polynomial used to generate GF(2**m)
+ g[] = coefficients of the generator polynomial, g(x)
+ alpha_to [] = log table of GF(2**m)
+ index_of[] = antilog table of GF(2**m)
+ ddata[] = information bits = coefficients of data polynomial, i(x)
+ bb[] = coefficients of redundancy polynomial x^(length-k) i(x) modulo g(x)
+ numerr = number of errors
+ errpos[] = error positions
+ recd[] = coefficients of the received polynomial
+ decerror = number of decoding errors (in _message_ positions)
+
+Files: usr/lib/airbear/dsd-neo (TETRA_crypto)
+Copyright: 2023 Midnight Blue (https://github.com/MidnightBlueLabs/TETRA_crypto)
+License: Apache-2.0
+ The TEA1, TEA2 and TEA3 keystream generators, at the revision dsd-neo pins, @TETRA_CRYPTO_REVISION@.
+ The source is published next to this package as TETRA_crypto-@TETRA_CRYPTO_REVISION@.tar.gz.
+ AirBear never decrypts anything. On Debian systems, the complete text of the Apache License version 2.0 is in
+ /usr/share/common-licenses/Apache-2.0.
+
+Files: usr/lib/airbear/dsd-neo (mbelib-neo)
+Copyright: the mbelib-neo contributors (https://github.com/arancormonk/mbelib-neo); 2010 mbelib Author
+License: NOASSERTION (mbelib-neo's own code GPL-2+, the original mbelib's ISC, PFFFT's licence and the ETSI tables)
+ mbelib-neo @MBELIBNEO_VERSION@, the vocoder library (IMBE, AMBE, AMBE+2 and TETRA ACELP), linked statically into
+ dsd-neo, built at -O2 without tuning for the build host's CPU. The source it was built from is published next to
+ this package as mbelib-neo-@MBELIBNEO_VERSION@-source.tar.gz, and at
+ https://github.com/arancormonk/mbelib-neo/releases/tag/v@MBELIBNEO_VERSION@
+ .
+ Its README says: "The project's contributions are GPL-2.0-or-later; original ISC mbelib notices and PFFFT's exact
+ license texts are retained. The source-only OP25 quality patch is GPL-3.0-or-later. TETRA codebook data retains its
+ ETSI attribution, while redistribution permission and GPL compatibility remain unresolved. No blanket license
+ conclusion is asserted for the combined distribution." Its licensing status (legal/status.md) says: "Aggregate
+ conclusions remain `NOASSERTION`; checks enforce records and packaging, not legal clearance." Its notices
+ (LICENSES/) and licensing records (legal/) are installed in /usr/share/doc/airbear-receiver/mbelib-neo/.
+ .
+ The original mbelib's notice:
+ .
+ ISC License
+ .
+ Copyright (C) 2010 mbelib Author
+ .
+ Permission to use, copy, modify, and distribute this software for any purpose
+ with or without fee is hereby granted, provided that the above copyright notice
+ and this permission notice appear in all copies.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+ REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+ FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+ INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+ OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+ THIS SOFTWARE.
+ .
+ Its notice for the ETSI tables (LICENSES/LicenseRef-ETSI-EN-300-395-2-data.txt), word for word:
+ .
+ LicenseRef-ETSI-EN-300-395-2-data
+ .
+ Scope: src/tetra/tetra_acelp_codebooks.c
+ Copyright (C) European Telecommunications Standards Institute (ETSI).
+ .
+ Numeric LSP and gain codebooks extracted from C-CODE/CLSP_334.TAB and
+ C-CODE/ENER_QUA.TAB in the archive attached to ETSI EN 300 395-2. Versions
+ V1.3.1 (2005-01) and V1.3.3 (2025-02) contain identical tables. The extractor
+ copies numeric data, not ETSI program code.
+ .
+ This identifier preserves attribution and records an unresolved permission
+ question. It is not a license grant. The project's GPL grant does not cover
+ these tables. Redistribution permission and GPL compatibility have not been
+ established. They are retained under the disclosed ETSI-RETAIN-1 exception.
+ .
+ The project reviewed the December 2022 ETSI IPR Policy on 2026-10-17:
+ https://www.etsi.org/images/files/IPR/etsi-ipr-policy.pdf
+ Historical applicability, contributor rights and any alternative terms remain
+ unresolved. See legal/status.md for the assessment and open evidence needs.
+ Decoder conformance and comparable implementations elsewhere do not establish
+ copyright permission. Copyright and patent questions are separate.
+ .
+ On Debian systems, the complete text of the GNU General Public License version 2 is in
+ /usr/share/common-licenses/GPL-2.
+
+Files: usr/lib/airbear/dsd-neo (PFFFT, in dsd-neo and in mbelib-neo)
+Copyright: 2020 Dario Mambro; 2019-2024 Hayati Ayguen; 2013 Julien Pommier; 2004 the University Corporation for
+ Atmospheric Research ("UCAR")
+License: BSD-like (FFTPACK)
+ PFFFT (https://github.com/arancormonk/pffft), at the revision dsd-neo and mbelib-neo pin,
+ @PFFFT_REVISION@. Its source is published next to this package as
+ pffft-@PFFFT_REVISION@.tar.gz (and inside mbelib-neo's). The notices of its compiled
+ backends are in /usr/share/doc/airbear-receiver/mbelib-neo/LICENSES/LicenseRef-PFFFT.txt.
+ .
+ Copyright (c) 2020  Dario Mambro ( dario.mambro@gmail.com )
+ Copyright (c) 2019  Hayati Ayguen ( h_ayguen@web.de )
+ Copyright (c) 2013  Julien Pommier ( pommier@modartt.com )
+ .
+ Copyright (c) 2004 the University Corporation for Atmospheric
+ Research ("UCAR"). All rights reserved. Developed by NCAR's
+ Computational and Information Systems Laboratory, UCAR,
+ www.cisl.ucar.edu.
+ .
+ Redistribution and use of the Software in source and binary forms,
+ with or without modification, is permitted provided that the
+ following conditions are met:
+ .
+ - Neither the names of NCAR's Computational and Information Systems
+ Laboratory, the University Corporation for Atmospheric Research,
+ nor the names of its sponsors or contributors may be used to
+ endorse or promote products derived from this Software without
+ specific prior written permission.
+ .
+ - Redistributions of source code must retain the above copyright
+ notices, this list of conditions, and the disclaimer below.
+ .
+ - Redistributions in binary form must reproduce the above copyright
+ notice, this list of conditions, and the disclaimer below in the
+ documentation and/or other materials provided with the
+ distribution.
+ .
+ THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ EXPRESS OR IMPLIED, INCLUDING, BUT NOT LIMITED TO THE WARRANTIES OF
+ MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ NONINFRINGEMENT. IN NO EVENT SHALL THE CONTRIBUTORS OR COPYRIGHT
+ HOLDERS BE LIABLE FOR ANY CLAIM, INDIRECT, INCIDENTAL, SPECIAL,
+ EXEMPLARY, OR CONSEQUENTIAL DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH THE
+ SOFTWARE.

@@ -1,0 +1,31 @@
+dump978-fa uses boost::regex once, to split a [host:]port option. The C++ standard library's
+std::regex does the same, so the binary needs no Boost.Regex, whose static archive would bring ICU with it.
+build-dump978.sh applies this with patch -p1 before building.
+
+--- a/dump978_main.cc
++++ b/dump978_main.cc
+@@ -7,10 +7,10 @@
+ #include <boost/asio/signal_set.hpp>
+ #include <boost/exception/diagnostic_information.hpp>
+ #include <boost/program_options.hpp>
+-#include <boost/regex.hpp>
+ 
+ #include <iostream>
+ #include <memory>
++#include <regex>
+ 
+ #include "convert.h"
+ #include "demodulator.h"
+@@ -38,9 +38,9 @@
+     po::validators::check_first_occurrence(v);
+     const std::string &s = po::validators::get_single_string(values);
+ 
+-    static const boost::regex r("(?:([^:]+):)?(\\d+)");
+-    boost::smatch match;
+-    if (boost::regex_match(s, match, r)) {
++    static const std::regex r("(?:([^:]+):)?(\\d+)");
++    std::smatch match;
++    if (std::regex_match(s, match, r)) {
+         listen_option o;
+         o.host = match[1];
+         o.port = match[2];

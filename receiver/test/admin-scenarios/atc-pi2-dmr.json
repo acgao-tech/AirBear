@@ -1,0 +1,24 @@
+{
+  "description": "atc-pi2 on 30 October 2026, before DMR's rollout: ADS-B on RTLAPRS1 and APRS on the Nooelec NESDR SMArt v5 (12345678, a TCXO dongle), seven packets in the last hour, both chosen; FREQUENCY_CORRECTION=off; DMR waiting for a dongle. Give the Nooelec the DMR job and APRS waits; give it back and DMR waits. Claimed by the owner's phone (code D4MR-K7QF).",
+  "receiver": {"name": "atc-pi2", "addresses": ["192.168.1.20"], "id": "3b8e5d21-7c4a-4f19-a6d2-58e0c9b1f437"},
+  "admin": {"code": "D4MR-K7QF", "claimed": true, "claimedBy": "Owner's iPhone"},
+  "conf": {"FREQUENCY_CORRECTION": "off"},
+  "dongles": [
+    {"index": 0, "serial": "12345678", "name": "Nooelec, NESDR SMArt v5", "usb": "3-1",
+     "hears": {"adsb": 6, "uat": 0, "vdl2": 0, "acars": 0, "ais": 0, "aprs": 3}},
+    {"index": 1, "serial": "RTLAPRS1", "name": "Realtek, RTL2838UHIDIR", "usb": "1-1",
+     "hears": {"adsb": 397, "uat": 0, "vdl2": 0, "acars": 0, "ais": 0, "aprs": 2}}
+  ],
+  "remembered": {"roles": {"12345678": "aprs", "RTLAPRS1": "adsb"}, "how": "chosen",
+                 "hows": {"12345678": "chosen", "RTLAPRS1": "chosen"}},
+  "clients": {"30047": 1, "8001": 1, "4410": 1},
+  "status": {
+    "aprs": {"hour": 7, "total": 161, "lastAgo": 240, "startedAgo": 86400, "clients": 1},
+    "dmr": {"hour": 4, "total": 9, "lastAgo": 25, "startedAgo": 939, "clients": 1, "frequency": 441000000,
+            "gain": "auto", "gainNow": 8, "ppm": 0, "radios": {"1234567": {"lastAgo": 25, "calls": 1, "positions": 2}},
+            "positionsHour": 2, "callsHour": 1, "textsHour": 0, "dataHour": 0,
+            "clipping": {"lastAgo": 1500, "percent": 40.6}, "cfo": -130},
+    "gps": {"device": "/dev/ttyUSB0 at 4800 baud", "fix": true, "latitude": 33.6407, "longitude": -84.4277, "satellites": 9}
+  },
+  "delay": 10
+}

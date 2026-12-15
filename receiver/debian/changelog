@@ -1,0 +1,405 @@
+airbear-receiver (1.13.0) stable; urgency=medium
+
+  * Add Cosmic remote access with browser authorization for the receiver.
+  * Sponsor each client device and check its identity before forwarding feeds.
+  * Keep separate client approvals for each receiver.
+
+ -- ACGAO <admin@acgao.com>  Mon, 09 Nov 2026 15:00:00 -0500
+
+airbear-receiver (1.12.6) stable; urgency=medium
+
+  * Hold WFM stereo and RDS lock on strong stations. Measure pilot-to-noise
+    in the clean guard band, with hysteresis, a 60 ms mono-stereo crossfade
+    and equal centre level in both. RDS keeps bit timing through gaps and
+    decodes whatever the subcarrier's phase.
+  * Start Spectrum's automatic gain at 29 dB. Climb after 30 quiet seconds,
+    stay 3 dB under a gain that clipped, and let that ceiling expire after
+    10 minutes. Forget a saved gain after an hour.
+
+ -- ACGAO <admin@acgao.com>  Wed, 04 Nov 2026 18:11:16 -0500
+
+airbear-receiver (1.12.5) stable; urgency=medium
+
+  * Apply Spectrum tune, gain, rate and correction changes while streaming.
+    airbear-pan wrote tuner registers from inside the librtlsdr read callback,
+    where libusb refuses them (LIBUSB_ERROR_BUSY), so the dongle stayed at the
+    frequency and gain it opened with while the labels moved. A control thread
+    now writes them. Log librtlsdr's own messages and pan's refused settings.
+
+ -- ACGAO <admin@acgao.com>  Wed, 04 Nov 2026 17:09:23 -0500
+
+airbear-receiver (1.12.4) stable; urgency=medium
+
+  * Keep parked Spectrum filter widths within the persistent settings range.
+    Reject invalid widths before changing the saved receive setup.
+
+ -- ACGAO <admin@acgao.com>  Tue, 03 Nov 2026 16:07:49 -0500
+
+airbear-receiver (1.12.3) stable; urgency=medium
+
+  * Restore validated parked VFO, filter width, and squelch in Spectrum-only
+    mode. Acknowledge the complete saved setup without enabling audio.
+
+ -- ACGAO <admin@acgao.com>  Tue, 03 Nov 2026 16:01:56 -0500
+
+airbear-receiver (1.12.2) stable; urgency=medium
+
+  * Permit the apply service to clear saved radio settings under its strict
+    filesystem sandbox. Recover radios stopped during a failed apply request.
+
+ -- ACGAO <admin@acgao.com>  Tue, 03 Nov 2026 15:27:48 -0500
+
+airbear-receiver (1.12.1) stable; urgency=medium
+
+  * Correct capture bounds, FFT frequency measurements, analog filter widths,
+    stereo separation, and persistent DSP counters. Cache FFT windows and skip
+    filter calculations for discarded samples.
+  * Supply centered 1.536 MS/s IQ to the digital decoder. Validate RTL requests
+    and preserve complete passbands during rate changes. Label M17 as data only.
+  * Persist instrument settings in the writable state directory. Preserve
+    administrator changes and isolate decoder state across channel boundaries.
+  * Record each source once, share encoding by output format, filter sample-rate
+    conversion, and stream bounded recording replay with independent listeners.
+  * Bound requests and realtime queues. Refresh source demand when clients join
+    or leave. Preserve physical resolution through zoom and shared views.
+  * Apply Off immediately so preset mode and sample-rate handoffs remain valid.
+
+ -- ACGAO <admin@acgao.com>  Tue, 03 Nov 2026 14:59:52 -0500
+
+airbear-receiver (1.12.0) stable; urgency=medium
+
+  * Spectrum, a dongle job of its own. airbear-spectrum serves a window on that dongle: levels in
+    dBFS on TCP port 4420, and, when an app asks, what the dongle is tuned to as IMA ADPCM on 4421.
+    Tuning, the span, the gain and the demodulator are asked for on the picture's port and do not
+    restart the dongle. A digital mode runs dsd-neo against a loopback on the Pi, not a second open
+    of the dongle; an encrypted burst is shown and not played. Bonjour advertises spectrum=4420 and
+    spectrumaudio=4421. The bridge allows both, and holds a phone to four streams on the audio port,
+    as it does for DMR's voice. The job is chosen, like DMR: an upgrade does not hand a spare dongle
+    to it, and listening does not probe it. The antenna has to match the band. The package installs
+    airbear-pan, the program the service runs, built from pan/airbear-pan.c and linked against Debian's
+    librtlsdr. The service is not packaged without it.
+
+ -- ACGAO <admin@acgao.com>  Tue, 03 Nov 2026 11:16:02 -0500
+
+airbear-receiver (1.11.0) stable; urgency=medium
+
+  * The receiver keeps what it hears. airbear-history records ADS-B, GPS, and the other feeds it
+    can read into a SQLite database at /var/lib/airbear/history/History.sqlite, using the same
+    tables the app's History window already reads, and keeps doing so while the app is not open.
+    The app reads that database over TCP port 30200, and over Bluetooth by the bridge opening
+    that port. Bonjour advertises history=30200. "airbear status" shows whether history is
+    recording. Records older than Keep History For are deleted on the receiver; with recording
+    off, only the last six hours are kept.
+
+ -- ACGAO <admin@acgao.com>  Sun, 01 Nov 2026 18:00:00 -0400
+
+airbear-receiver (1.10.1) stable; urgency=medium
+
+  * What a radio sends can no longer crash the app or stop airbear-dmr, which read an NMEA sentence's speed, course and
+    altitude with Python's float(): that takes "1e300", "nan" and "inf" too. 1e300 knots went out on port 4410 as a
+    number like any other, and every app connected crashed making it a whole number: one packet did it. nan or inf
+    stopped airbear-dmr itself, losing the hour of voice, and would again after every restart for as long as the radio
+    sent it. They're now taken only as plain decimals within bounds (0 to 2,000 knots, 0 to 360 degrees, -1,000 to
+    100,000 m), or left out; dsd-neo's own readings are held to the same; and an event airbear-dmr fails on is logged
+    and dropped, costing only itself. The app checks the same bounds, for older receivers.
+  * Corrupt packets no longer become positions or texts. A packet's CRC-32 counted against it only on unconfirmed
+    rate-1/2 blocks: on rate 3/4, rate 1 or confirmed data, one whose CRC-32 failed still made a position whenever the
+    sentence's own checksum came out right (about one random sentence in 128; the same bit flipped in two digits moved
+    the DM-32UV 1.9 km north), and a text with no check at all. Every layout can be checked from dsd-neo's dump, and a
+    packet is now good only when its CRC-32 is right and dsd-neo didn't flag it ("unchecked" is left only for Motorola's
+    MNIS, whose span dsd-neo checks its own way). dsd-neo's own positions and texts from rows whose CRC failed, or with
+    a position error over 200 km or not known, are dropped too.
+  * Packets are read with more care. A proprietary header (an encryption header with its key and MI, or MNIS) no longer
+    takes the place of the packet's data header, which made up a source and target from the key's or MNIS's bytes, a
+    radio that wasn't there, which the app showed and kept in History; nor does a response header, whose retry flags
+    went out as data. A compressed header with a reserved opcode, an IP fragment, part of a longer message (FINAL 0), a
+    sentence without its checksum, a latitude marked E or W (or a longitude N or S) and a void fix at 0, 0 are data or
+    nothing, never a position. A radio's date more than a day from the receiver's clock (2007, after a GPS week
+    rollover) isn't passed on as its time, and the app dates the position as it's heard; so a recording replayed later
+    (the test fixtures) has no radio time either. A text must be printable throughout (80 % was enough, which random
+    bytes passed more often than not), UTF-16 sent little-endian is read so, and a text that dsd-neo and AirBear both
+    decode is sent once, whichever comes first. dsd-neo's "Last Fix" positions go as no fix.
+  * Calls stay whole. A call that dsd-neo loses in a fade and picks up again within half a second is one call, as
+    dsd-neo has it, so a call's end now waits a second before it's sent. An event row for another call, or the call's
+    own row without a source, no longer replaces the call going on: that call never ended, a call that never was began
+    and ended beside it, and its voice was never offered. A row without a call's encryption no longer clears it.
+  * Voice. A call's audio-end is never dropped for a slow listener (the app then couldn't play the next call for
+    seconds, and fetched the whole call again for History). A lone slot's voice on a repeater goes to the slot the dump
+    shows, also while a call on the other slot goes on or its end waits: the other slot's first words went into that
+    call. Only dsd-neo's voice is taken (from 127.0.0.1, and the one port it sends from), and if another program has UDP
+    port 4413, dsd-neo is given another port, rather than sending the calls' voice to that program. Voice waiting for
+    its call is bounded, and the 32 MB counts what each call kept costs besides its voice (an hour of one-block calls
+    held ten times what was counted). If DMR_VOICE changes while airbear-dmr waits for its dongle, the apps that
+    connected meanwhile are sent the hello again (they kept the old setting until they connected again). The voice is
+    "never written to a file", as the app's choice now says, not "never on the SD card", since the Pi may swap it out:
+    airbear-dmr.service has MemorySwapMax=0, which keeps it out of swap where the kernel's memory controller is on
+    (Raspberry Pi OS has it off). And the hour kept goes whenever airbear-dmr starts again, which any DMR setting from
+    the app makes it do; the README and airbear.conf now say so.
+  * The ports hold up against clients that misbehave, or a burst of them. The voice port (4411) took requests without
+    bound: now a client may have eight waiting, and one that asks faster is read no further until it's answered, so a
+    flood costs only the client sending it; four clients may come from any one address but the receiver's own (the
+    Bluetooth bridge's); one that comes when there's no place is told "too many clients"; a client must take each line
+    whole within 30 seconds or be let go; and no more than 16 KB waits unsent in the kernel for a client (Linux let that
+    grow to megabytes, where live voice that can't keep up can't be dropped). A line nested too deep for Python 3.11's
+    json ended the voice port's reader without giving back its place, so 32 such lines, from the network or over
+    Bluetooth, filled the port; now it's answered as any line that isn't a request. airbear-admin answers one "invalid",
+    where the connection used to end, airbear-dmr's reading of dsd-neo's API passes over one, and airbear-sonde one from
+    auto_rx, and an answer from auto_rx's web page that isn't HTTP (either stopped it, and auto_rx with it). The ports'
+    accept loops (4410, 4411, 30100, 8001, 3411, 4030, 10110, 15550 and 15555) each ended at the first failure to accept
+    (out of file descriptors in a burst of connections, say), leaving the port open and greeting no one while systemd
+    said all was well, or, for airbear-admin, exiting; now each logs it once, waits a tenth of a second and goes on.
+  * DMR_GAIN=auto changes the gain only once dsd-neo says it has taken the change (the status, the app and the gain
+    remembered could give one dsd-neo never had), and remembers the gain it stepped down from as a ceiling, climbing
+    back to it only after a back-off of 15 minutes, doubling to four hours each time the gain clips there again: a radio
+    heard less often than every 15 minutes found the gain back where it had failed every time (a handheld every 20
+    minutes lost 12 transmissions of 12 in the review's simulation; now 3, and then the gain stays at 8 dB). Choosing
+    the gain in the app no longer leaves a stale one remembered.
+  * Every wait and interval is on the monotonic clock. A Pi has no clock of its own, and NTP setting it forward as the
+    network came up made airbear-dmr think dsd-neo had sent nothing for 30 seconds, restarting it and losing the hour of
+    voice; set back, it held calls' ends, recordings, gain changes and the status file until it caught up. The APRS,
+    sonde and ACARS/VDL2 status files, Remote ID's repeats and drone count, airbear-admin's lockout after wrong codes
+    and airbear apply's deadlines are fixed the same way.
+  * Stopping. airbear-dmr's SIGTERM handler could deadlock against its own main loop, so "systemctl stop", or a DMR
+    setting applied from the app, hung for 90 seconds until systemd killed it; it stops in a fraction of a second now.
+    The Bluetooth bridge now handles SIGTERM too, closing its streams and removing its status file, which "airbear
+    status" went on reading after it had stopped.
+  * The Bluetooth bridge read each service's output as fast as it came, without bound; it now holds at most 8 KB a
+    stream that its main loop hasn't handed to BlueZ, then holds the service back. A request the service can't take at
+    once closes its stream rather than holding up every stream, and a phone may have four streams to the voice port, of
+    its sixteen.
+  * The package depends on python3 (>= 3.10), the oldest the services run on (it said 3.9, on which four of them stop as
+    they start), and its description names every port it serves. The copyright file labels dsd-neo and mbelib-neo
+    NOASSERTION, as upstream does, quoting its licensing review and the notices it keeps (neural75's MIT licence, Simon
+    Rockliff's, and the BCH3 notice on the EDACS code, free for non-commercial use), and the package installs their
+    licensing records in /usr/share/doc/airbear-receiver/. The scripts that build the decoders are published with their
+    source, and build.py packages only the decoder builds those scripts record, and only what debian/changelog has
+    released.
+  * Smaller things: APRS, sonde and DMR list the dongles once as they start, not two or three times (each listing runs
+    rtl_test); a wrong DMR setting is logged with airbear apply's reason; and airbear-dmr's status file keeps only the
+    voice figures "airbear status" reads.
+
+ -- ACGAO <admin@acgao.com>  Sat, 31 Oct 2026 14:45:00 -0400
+
+airbear-receiver (1.10.0) stable; urgency=medium
+
+  * DMR voice: airbear-dmr now has dsd-neo decode each call's voice (AMBE+2, with the mbelib-neo the package has
+    carried since 1.9.0) and serves it on TCP port 4411, on the network and over Bluetooth (Bonjour advertises
+    dmrvoice=4411, and the bridge allows it), as IMA ADPCM in JSON lines, 100 ms a line: live, as it's heard, to an
+    app that asks for it (it's off until one does, so a phone that only wants positions doesn't pay for it), and a
+    call at a time to an app that asks for one. A listener takes about 6.3 KB a second while someone talks, room for
+    it over Bluetooth beside the other feeds. A call's end on port 4410 says "audio": true when its voice is kept.
+  * The calls' voice is kept in memory only, never written to the SD card: the calls of the last hour, 32 MB at most
+    (about two hours of speech), the oldest going first, and ten minutes of any one call. An encrypted call has none;
+    AirBear never decrypts anything.
+  * dsd-neo sends the voice to airbear-dmr over UDP on 127.0.0.1:4413, slot 1 on the left and slot 2 on the right
+    when both slots of a repeater's output carry voice, and a lone slot on both, so each call takes its own slot's
+    (and when two calls are going on and only one speaks, the slot dsd-neo last showed voice on). A call's voice
+    starts a little before the call shows in dsd-neo's API (0.11 s on atc-pi2), so voice waits a second for its call.
+    On a Pi 5 the voice costs about 1.3 % of a core while someone talks.
+  * DMR_VOICE=no in airbear.conf, or from the app, keeps voice off, as 1.9.0 had it.
+
+ -- ACGAO <admin@acgao.com>  Fri, 30 Oct 2026 23:30:00 -0400
+
+airbear-receiver (1.9.0) stable; urgency=medium
+
+  * DMR radios, an eighth dongle job: a new service, airbear-dmr, runs dsd-neo on the DMR dongle, tuned to
+    DMR_FREQUENCY (441.000 MHz, the US national DMR simplex calling channel, unless set; the app can set any frequency
+    from 136 to 174 or 400 to 480 MHz, a repeater's output, say), and serves what it hears on TCP port 4410, on the
+    network and over Bluetooth (Bonjour advertises dmr=4410), one JSON line each: the radios' positions, their calls
+    as they start and end (source, target, group or private, slot, colour code, talker alias, encryption), their text
+    messages, and the data packets AirBear doesn't understand. DMR comes last among the jobs, since it's heard only
+    where someone has a DMR radio; listening never suggests it, so it comes from a choice in the app or setup, a serial
+    number with DMR (or 441 or 440 with letters) in it, or airbear.conf. It decodes only within about 2 kHz of the
+    channel, so it wants a dongle with a TCXO (Nooelec's SMArt, RTL-SDR Blog's V3 and V4), and the app and "airbear
+    status" say so of any other (needs-tcxo).
+  * dsd-neo 2.11.4 (GPL 3) and the vocoder library it can't be built without, mbelib-neo 2.6.2 (GPL 2, with ISC and
+    BSD-like parts and a notice about some ETSI tables, in the copyright file), are built from source with PFFFT and
+    TETRA_crypto at the revisions dsd-neo pins (decoder/build-dsd-neo.sh, decoder/build-mbelib-neo.sh), mbelib-neo
+    linked into dsd-neo (decoder/dsd-neo-static-mbelib.patch) so nothing of it is installed beside it. Their source,
+    and the patch, are published with the package. dsd-neo runs with its audio off; voice comes in a later version.
+    The package now depends on libsndfile1 and libssl3t64 (or libssl3).
+  * The Baofeng DM-32UV's position, an NMEA sentence in a UDP packet that dsd-neo doesn't decode, is decoded by
+    AirBear from dsd-neo's dump of the packet: the data header's CRC, the packet's CRC-32, the compressed UDP/IP
+    header, and the sentence, whose checksum the radio gets wrong (it's right for $GNRMC, which the radio's GNSS chip
+    wrote before the radio renamed it $GPRMC). Positions dsd-neo decodes itself (LRRP, LIP, GPS in voice calls) come
+    through too.
+  * DMR_GAIN=auto, the default, is a clip guard: the gain starts at 20 dB, or where it last settled on that dongle,
+    and drops 6 dB, to 8 at the least, when a transmission clips the dongle by 20 % or more and nothing of it decodes
+    (40.6 % at 20 dB decoded nothing on 23 October), or two that clip that much come within ten minutes; a few percent
+    is left alone (5.7 % at 8 dB, and 0.2 % at 2.7, decoded cleanly on 30 October). After 15 minutes without the level
+    too high, it climbs back a step at a time towards 20 dB, so one strong transmission nearby doesn't leave the
+    receiver deaf to distant radios. It changes the gain only once the air has been quiet for 1.5 seconds and no call
+    is going on, since dsd-neo reopens the dongle to change it: in the first live test, a step taken just as the
+    DM-32UV's second position started lost the position, and three steps took the gain from 20 dB to 2 in two and a
+    half minutes for one handheld a few rooms away. Choosing "auto" again in the app starts it from 20 dB.
+  * The Bluetooth bridge takes 16 streams a device, up from 12: the app's receiver streams are twelve with DMR.
+
+ -- ACGAO <admin@acgao.com>  Fri, 30 Oct 2026 18:30:00 -0400
+
+airbear-receiver (1.8.2) stable; urgency=medium
+
+  * APRS starts again when its dongle is unplugged. rtl_fm doesn't notice: it logs "cb transfer status: 5,
+    canceling..." and hangs, so when atc-pi2's APRS dongle was swapped for a new one, airbear-aprs went on holding the
+    old one until it was restarted by hand (and a dongle that dropped off USB in September likely left APRS silent the
+    same way for six weeks). airbear-aprs now watches its dongle's USB device every five seconds and stops when it's
+    gone, and systemd starts it again on whichever dongle has the APRS job by then. A stop that systemd asks for is no
+    longer logged as a failure because Direwolf and rtl_fm stopped with it.
+  * Dongles with a TCXO aren't corrected. rtl_test -p, the frequency correction's measurement, is good to several ppm
+    at best: on atc-pi2 it put a new Nooelec NESDR SMArt v5, whose crystal is good to 0.5 ppm, at 7 ppm over its 75
+    seconds and 12 over four minutes, its ten-second readings wandering from -20 to +33, so "correcting" it detuned it.
+    Nooelec's NESDR SMArt and SMArTee and RTL-SDR Blog's V3 and V4 (by the product name the dongle reports) are given no
+    correction and aren't measured. "airbear status", the app's state and listening show the correction actually
+    applied: none for a TCXO dongle, and none at all with FREQUENCY_CORRECTION=off (status showed the remembered
+    figure even then).
+
+ -- ACGAO <admin@acgao.com>  Fri, 30 Oct 2026 15:40:00 -0400
+
+airbear-receiver (1.8.1) stable; urgency=medium
+
+  * Listening counts aircraft properly. It read readsb's stats.json, whose totals move in ten-second buckets that line
+    up with the clock, so ten seconds of listening saw anything from a second's messages to all of them: the first
+    listen from the app on atc-pi2 counted 85 messages on a dongle whose feed was taking 695 in ten seconds, and
+    suggested nothing. It now reads aircraft.json's running total, written every second. Listening for APRS, AIS,
+    ACARS and VDL2 corrects each dongle for its measured frequency error, as the feeds do (a dongle 59 ppm off heard
+    no APRS while listening uncorrected), and a dongle that couldn't be opened gets a second try once the others are
+    done (one of two dump978-fa started together failed to open its dongle), unless listening was cancelled.
+
+ -- ACGAO <admin@acgao.com>  Fri, 23 Oct 2026 18:15:00 -0400
+
+airbear-receiver (1.8.0) stable; urgency=medium
+
+  * The app manages the receiver's hardware, over the network and over Bluetooth alike, with no ssh:
+    airbear-admin, a new service running as the airbear user, serves it on TCP port 30100 (Bonjour advertises
+    admin=30100), and the Bluetooth bridge reaches it there and gains SEND, which writes a request into a stream
+    for the device that opened it. The app sees each dongle with its serial number, USB port, job and why it has
+    it, and each feed with its dongle, service and how it's doing; chooses each dongle's job (a dongle chosen to be a
+    spare now stays idle, rather than going to the first feed without one, in setup too), the APRS frequency, the
+    ACARS and VDL2 channels and gains, the sonde frequencies and the location; listens on every dongle at once, band
+    by band, for about 2 1/3 minutes, with the decoders the feeds use (APRS through rtl_fm and Direwolf, for a
+    minute), to suggest which antenna is on which dongle and to say which hears next to nothing; gives dongles that
+    share a serial number, and a sonde dongle whose serial is a number, serial numbers of their own, resetting each
+    one's USB device so it reads the new one without being replugged, and moving its remembered job to it (setup
+    does the same now); and restarts the feeds, restarts the receiver or shuts it down. What needs root goes through
+    airbear apply (airbear-apply.path and airbear-apply.service), which does only what a fixed list allows: the
+    airbear.conf keys above, the dongle keys back to auto, AirBear's seven radio services, and rebooting or powering
+    off when ALLOW_SHUTDOWN=yes. Anyone can see the state; changing anything needs the receiver's admin code, which
+    the first app to manage the receiver is given, and "sudo airbear code" shows (--reset makes a new one); wrong
+    codes are answered slowly and, too many, refused for ten minutes. "airbear status" has an Admin line, with its
+    clients and whether the receiver has been claimed. airbear-admin --simulate runs the same server with the
+    hardware from a scenario, for the app's tests.
+  * Frequency correction. A dongle tunes a little off the frequency it's asked for, by its crystal's error: atc-pi2's
+    RTLADSB1 is 50 ppm off, 7 kHz at 144 MHz, and decoded no APRS at all in half an hour, then four packets in three
+    minutes once corrected. The APRS, AIS, ACARS, VDL2 and sonde services now measure each dongle's error the first
+    time they use it (rtl_test -p for 75 seconds, against the Pi's clock while it's synchronized), remember it by
+    dongle in /var/lib/airbear/corrections.json (a dongle given a new serial number keeps it), and give it to their
+    decoders: rtl_fm's and AIS-catcher's and acarsdec's -p, dumpvdl2's --correction, auto_rx's ppm. ADS-B and UAT,
+    whose signals are a megahertz wide, aren't corrected. FREQUENCY_CORRECTION=off in airbear.conf corrects nothing.
+    "airbear status" shows a dongle's correction beside it, and the app sees it as each dongle's ppm.
+  * "airbear status" says APRS has heard "nothing yet" for the first minute after it starts, rather than "nothing
+    heard in 6 s".
+
+ -- ACGAO <admin@acgao.com>  Fri, 23 Oct 2026 21:00:00 -0400
+
+airbear-receiver (1.7.1) stable; urgency=medium
+
+  * APRS no longer locks the app out. Direwolf's own KISS port took three clients at most and never noticed one that
+    had gone without a word (a Mac asleep, a phone out of range, a VPN that dropped) while nothing was heard, so three
+    of those left the app unable to connect to port 8001 until Direwolf restarted. airbear-aprs now serves port 8001
+    itself, to any number of clients, open while the dongle is awaited as the other feeds' ports are, and Direwolf
+    hands it each frame on a pseudo-terminal, serving nothing on the network. Every feed AirBear serves itself (APRS,
+    GPS, Remote ID, radiosondes, ACARS and VDL2) now turns TCP keepalive on for each client, so one that has gone is
+    let go of within about two minutes. "airbear status" shows APRS's frequency and the packets heard in the last
+    hour, or when the last one came, so an antenna that hears nothing shows.
+
+ -- ACGAO <admin@acgao.com>  Fri, 23 Oct 2026 15:30:00 -0400
+
+airbear-receiver (1.7.0) stable; urgency=medium
+
+  * ACARS and VDL Mode 2: two more feeds, for the messages aircraft exchange with their airlines and air traffic
+    control. acarsdec 4.6 and dumpvdl2 2.7.0, built from source shipped with the package with libacars 2.2.1
+    linked in for the ADS-C, CPDLC, MIAM and media advisory layers, each decode from a dongle of their own with an
+    airband antenna (ACARS around 131 MHz, VDL2 at 136.975 MHz) and send their JSON to airbear-datalink, which
+    serves it on TCP ports 15550 and 15555, on the network and over Bluetooth; Bonjour advertises them as
+    acars=15550 and vdl2=15555. ACARS and VDL2 are two more dongle roles, offered a spare dongle after AIS and
+    before UAT and Sonde (a dongle that had UAT or Sonde only as the one left over keeps it); setup listens at
+    136.975 MHz and at 131.550 and 130.025 MHz to suggest them, and asks which region's channels to use
+    (ACARS_FREQUENCIES and VDL2_FREQUENCIES; ACARS_GAIN and VDL2_GAIN set the tuner gain, 40 dB by default).
+    "airbear status" shows each with its channels and the messages in the last minute. Nothing is shared: the
+    decoders' StatsD, MQTT and ZeroMQ outputs aren't used or built. The Bluetooth bridge now allows twelve streams
+    a phone, one for each of the app's ten feeds and two to spare. The package now depends on GLib, cJSON and
+    jansson from Debian.
+
+ -- ACGAO <admin@acgao.com>  Fri, 23 Oct 2026 15:00:00 -0400
+
+airbear-receiver (1.6.0) stable; urgency=medium
+
+  * Radiosondes: a seventh feed, for weather balloons. airbear-sonde runs radiosonde_auto_rx 1.9.0, built from
+    source shipped with the package with a small patch, on a dongle of its own with a 400 MHz antenna: it scans
+    400.05 to 406 MHz for sondes, or watches the frequencies in SONDE_FREQUENCIES, and serves every field of each
+    frame as a line of JSON on TCP port 4030, on the network and over Bluetooth; Bonjour advertises it as
+    sonde=4030. Sondes are a fifth dongle role, last in the order a spare dongle is offered, chosen in setup, by a
+    serial number saying SONDE or 403, or in airbear.conf; setup asks which frequencies to watch and gives the
+    dongle a serial number of its own when it needs one, since auto_rx finds its dongle by serial number. Nothing
+    is shared with SondeHub unless SONDEHUB_CALLSIGN is set, and auto_rx's web page listens on 127.0.0.1 only.
+    The package now depends on Debian's numpy, requests, Flask, Flask-SocketIO, dateutil and semver for Python,
+    sox, usbutils and libfftw3-single3.
+
+ -- ACGAO <admin@acgao.com>  Fri, 23 Oct 2026 09:00:00 -0400
+
+airbear-receiver (1.5.0) stable; urgency=medium
+
+  * Remote ID: a sixth feed, for drones. airbear-rid hears their Bluetooth broadcasts on the Pi's own radio,
+    beside the Bluetooth bridge, and with a USB Wi-Fi adapter that can listen in monitor mode, the Wi-Fi
+    broadcasts (beacons and NAN) that DJI drones use, and serves each frame as a line of JSON on TCP port 3411,
+    on the network and over Bluetooth; Bonjour advertises it as rid=3411. The app decodes the messages.
+    "airbear setup" asks about the Wi-Fi adapter when there's one that can, and tells NetworkManager to leave
+    that one adapter alone (/etc/NetworkManager/conf.d/airbear-rid.conf, removed on purge), since on Pi OS 13
+    it otherwise keeps the radio from being tuned. RID_BLUETOOTH, RID_WIFI_DEVICE and RID_WIFI_CHANNELS in
+    airbear.conf choose the radios. It runs as the airbear user with two capabilities, CAP_NET_ADMIN and
+    CAP_NET_RAW, for the Wi-Fi adapter. The package now depends on iw.
+
+ -- ACGAO <admin@acgao.com>  Thu, 22 Oct 2026 18:00:00 -0400
+
+airbear-receiver (1.4.0) stable; urgency=medium
+
+  * FIS-B: the Bluetooth bridge now reaches dump978-fa's raw frames on TCP port 30978, so the app can read the
+    weather, TFRs and NOTAMs that FAA ground stations send on 978 MHz over Bluetooth as well as the network, and
+    Bonjour advertises the port as fisb=30978. "airbear status" shows it beside UAT. Nothing else changes: the
+    UAT dongle and dump978-fa already served it.
+
+ -- ACGAO <admin@acgao.com>  Thu, 22 Oct 2026 12:00:00 -0400
+
+airbear-receiver (1.3.0) stable; urgency=medium
+
+  * UAT: a fifth feed, for aircraft on 978 MHz in the United States, with the TIS-B and ADS-R traffic the FAA's
+    ground stations relay. dump978-fa, built from source shipped with the package, decodes it from a dongle of
+    its own and serves decoded aircraft as JSON on TCP port 30979, on the network and over Bluetooth, and raw
+    frames, ground station uplinks included, on 30978. "airbear setup" listens at 978 MHz to suggest the dongle,
+    a serial number saying UAT or 978 chooses, and a feed without a dongle waits for one.
+
+ -- ACGAO <admin@acgao.com>  Wed, 21 Oct 2026 23:00:00 -0400
+
+airbear-receiver (1.2.0) stable; urgency=medium
+
+  * ADS-B: readsb also serves its per-aircraft JSON on TCP port 30047, on the network and over Bluetooth, so the
+    app can show everything it decodes: squawk, airspeeds, selected altitude and heading, category, integrity
+    figures, signal and more. SBS on 30003 stays for older app versions and other software.
+    ADSB_JSON_INTERVAL in airbear.conf sets how often each aircraft is sent (1 second by default).
+
+ -- ACGAO <admin@acgao.com>  Wed, 21 Oct 2026 20:00:00 -0400
+
+airbear-receiver (1.1.0) stable; urgency=medium
+
+  * AIS: a third feed, for ships, buoys and other AIS stations. AIS-catcher, built from source shipped with the
+    package, decodes both AIS channels from a dongle of its own and serves NMEA on TCP port 5010, on the network
+    and over Bluetooth. "airbear setup" asks what each dongle is for (ADS-B, APRS, AIS or nothing), listening at
+    1090 and 162 MHz to suggest, and a feed without a dongle waits for one.
+
+ -- ACGAO <admin@acgao.com>  Tue, 20 Oct 2026 09:00:00 -0400
+
+airbear-receiver (1.0.0) stable; urgency=medium
+
+  * First packaged release: ADS-B (readsb or dump1090-mutability), APRS (Direwolf), GPS and the Bluetooth bridge,
+    with automatic dongle roles, "airbear status" and "airbear setup", and Bonjour discovery.
+
+ -- ACGAO <admin@acgao.com>  Sat, 17 Oct 2026 03:30:00 -0400

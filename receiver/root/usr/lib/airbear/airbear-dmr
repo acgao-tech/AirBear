@@ -1,0 +1,2695 @@
+#!/usr/bin/python3
+#
+# DMR: serves the DMR radios (Digital Mobile Radio) this receiver hears on TCP port 4410, for the app: their positions,
+# their calls as they start and end, their text messages, and the data packets AirBear doesn't understand, one JSON
+# line each (Docs/DMR.md, section 6).
+#
+# dsd-neo, which comes with AirBear, listens on the DMR dongle at DMR_FREQUENCY (441.000 MHz, the US national DMR
+# simplex calling channel, unless set) with its own RTL-SDR input, and this reads it two ways: its API (JSON lines on
+# 127.0.0.1:4412) for calls and its readings of the signal, and its -Z dump on standard error for data packets, whose
+# bytes nothing else shows. A Baofeng DM-32UV sends its GPS as an NMEA sentence in a UDP packet that dsd-neo doesn't
+# decode ("Unknown Decode Format"), so this decodes the packet itself: it checks the data header's CRC and the
+# packet's CRC-32, unpacks the compressed UDP/IP header and reads the sentence, whose checksum the radio gets wrong (it
+# is right for $GNRMC, which the radio's GNSS chip wrote before the radio renamed it $GPRMC).
+#
+# Voice (Docs/DMR.md, section 9) is on TCP port 4411: dsd-neo decodes each call's voice to 8 kHz PCM and sends it to
+# 127.0.0.1:4413 (-o udp; another free port there, if another program has that one), and this gives each call its
+# audio, encodes it as IMA ADPCM, keeps the calls of the last hour in memory (32 MB at most, and never written to a
+# file: airbear-dmr.service keeps it out of swap where it can), and sends it, in JSON lines, to the clients that ask:
+# live, as it's heard, to those that switched it on, and a call at a time to those that ask for one. The hour kept goes
+# whenever airbear-dmr starts again: a DMR setting changed from the app, anything else the app does that restarts the
+# radio services (assigning dongles, listening, serial numbers), dsd-neo exiting or going quiet, the dongle unplugged,
+# an upgrade. DMR_VOICE=no keeps voice off (-o null), as it was before 1.10.0.
+#
+# With DMR_GAIN=auto the tuner gain starts at 20 dB (or where it last settled on this dongle) and drops 6 dB, to no less
+# than 8, when a transmission clips the dongle badly enough to hurt (ClipGuard), and climbs back a step at a time after
+# 15 minutes without clipping, but back to a gain that clipped that badly only after longer, the longer each time it
+# clips there again (4 hours at most): a handheld in the house overloads a dongle set for radios miles away, and a
+# gain set for the handheld leaves the receiver deaf to them. It changes only between transmissions, since dsd-neo
+# reopens the dongle for it, and a change counts once dsd-neo's API has taken it.
+#
+# The ports are open while the dongle is awaited. Writes what it hears to /run/airbear/dmr.json for "airbear status".
+# If dsd-neo stops, sends no readings for 30 seconds, or its dongle is unplugged, this stops too, and systemd starts it
+# again, on whichever dongle has the DMR job by then; the last 500 lines dsd-neo wrote go to
+# /run/airbear/dmr/recent.txt when it stops that way.
+#
+# Two clocks. Every interval and time-out here (the watchdog's 30 seconds, a call's end waiting for dsd-neo to take it
+# back up, a recording's last half second, the hour of voice kept, the clip guard's quarter hours, the status file's
+# five seconds) is measured on the monotonic clock, time.monotonic(), which is `tick` throughout; the receiver's clock,
+# time.time(), which is `now`, gives only the times the lines carry ("received", a call's start and end) and the files
+# keep. A Pi has no clock of its own: it boots at the time it last saved, and NTP steps it, a day or more at once, when
+# the network comes up. On the receiver's clock a step forward was 30 seconds without readings, and the watchdog
+# restarted dsd-neo, failing and taking the hour of voice with it; a step back held every call's end, every recording
+# and every change of gain until the clock had caught up again.
+#
+# For the tests, and the app's tests on a Mac, it runs a stand-in for dsd-neo, with no dongle (test/test-airbear-dmr.py
+# has the commands):
+#
+#   python3 airbear-dmr --decoder ../../../../test/fake-dsd-neo.py --port 14410 --voice-port 14411 --run-dir /tmp/dmr
+#
+import argparse
+import array
+import base64
+import collections
+import datetime
+import ipaddress
+import json
+import math
+import os
+import queue
+import re
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import unicodedata
+from dataclasses import dataclass
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # beside it in the source, as installed
+sys.path.insert(1, "/usr/lib/airbear")
+
+import airbear_receiver as receiver  # noqa: E402
+from airbear_receiver import (DEFAULTS, Dongle, DongleWatch, LineServer, accept_connections, is_yes,  # noqa: E402
+                              keep_alive, log, receiver_time, request_lines, sleep_forever, write_json)
+
+API_PORT = 4412  # dsd-neo's API, on 127.0.0.1 only
+AUDIO_PORT = 4413  # dsd-neo's decoded voice (UDP), to 127.0.0.1 only
+LOOP_SECONDS = 0.2  # the main loop looks round at least this often (a call's voice is finished within half a second)
+STATUS_SECONDS = 5
+REPORT_SECONDS = 60  # a status line to the clients
+HOUR = 3600
+WATCH_SECONDS = 5  # for the dongle being unplugged
+STALL_SECONDS = 30  # no readings from dsd-neo, or none of its stream, for this long: it's stuck
+API_WAIT_SECONDS = 10  # for dsd-neo's API, as it starts and if it closes
+STOP_SECONDS = 5
+RECENT_LINES = 500
+WARNING_SECONDS = 60  # each kind of dsd-neo warning goes to the journal at most this often (but clipping)
+AIR_SECONDS = 0.25  # how often the dump says something's on the air, at most
+RF_SECONDS = 3  # a reading of the signal this recent belongs to what was just heard
+RADIO_SECONDS = 86400  # radios the status file lists
+LONGEST_API_LINE = 262144  # dsd-neo's own limit
+
+START_GAIN = 20  # dB, where DMR_GAIN=auto starts, and the most it raises the gain to again
+GAIN_STEP = 6
+AUTO_FLOOR = 8  # dB: the least DMR_GAIN=auto lowers it to (ClipGuard says why)
+HEAVY_CLIP_PERCENT = 20.0  # 40.6% decoded nothing on 23 October; 5.7% and 0.2% decoded cleanly on 30 October
+HEAVY_TRANSMISSIONS = 2  # transmissions that clipped heavily but decoded, within HEAVY_SECONDS, that lower it
+HEAVY_SECONDS = 600
+RECOVER_SECONDS = 900  # without a level warning, before it raises the gain a step
+CEILING_SECONDS = 4 * HOUR  # the longest it keeps under a gain that clipped heavily (at first RECOVER_SECONDS)
+QUIET_SECONDS = 1.5  # of nothing on the air: a transmission has ended, and the gain may change
+MOST_GAIN = 49  # dsd-neo's rtl input takes 0 to 49 (and the least, receiver.DMR_LEAST_GAIN, is 1)
+
+AUDIO_RATE = 8000  # dsd-neo's decoded voice: 8 kHz, 16 bits, two channels, a datagram every 20 ms while anyone talks
+BLOCK_SAMPLES = 160  # an IMA ADPCM block: 20 ms
+BLOCK_BYTES = 4 + BLOCK_SAMPLES // 2
+BLOCK_SECONDS = BLOCK_SAMPLES / AUDIO_RATE
+LINE_BLOCKS = 5  # blocks a line: 100 ms of voice, 420 bytes, 560 in base64
+HEAD_SECONDS = 1.0  # voice this long before its call shows in the API is the call's (dsd-neo's ran 0.11 s ahead)
+TAIL_SECONDS = 0.5  # and this long after it ended (none came after on 30 October; this is for the unexpected)
+PENDING_DATAGRAMS = 100  # voice waiting for its call at most: two seconds of dsd-neo's datagrams, twice HEAD_SECONDS
+KEEP_SECONDS = HOUR  # calls' voice is kept in memory this long after they end...
+KEEP_BYTES = 32 * 1024 * 1024  # ...and this much of it at most: about two hours of speech, written to no file
+# What a call kept costs in memory besides its blocks (its Recording, the strings and numbers it holds, its place in the
+# store and in the hour's count), counted against KEEP_BYTES with them: 461 bytes on Python 3.12 and 3.14, measured
+# with 5,000 kerchunks of a block each (0.4 MB of blocks), which before Recording's __slots__ cost 790 bytes each more,
+# 4 MB in all that KEEP_BYTES didn't count
+RECORDING_BYTES = 512
+LONGEST_CALL_SECONDS = 600  # a call's voice beyond this isn't kept or sent (a radio's time-out is a few minutes)
+LIVE_BACKLOG = 20  # live audio lines (2 seconds) waiting for a slow client; more are dropped (seq shows the gap)
+ANSWER_BACKLOG = 256  # answers (and calls' audio-ends), and recordings asked for, waiting for a client: it's let go
+CLIENT_REQUESTS = 8  # a client's requests waiting for the main loop, with answers waiting for it: no more is read
+VOICE_CLIENTS = 32
+PEER_CLIENTS = 4  # from one address (not the receiver's own: the Bluetooth bridge's, for every phone, come from there)
+SEND_SECONDS = 30  # a line a voice client hasn't taken all of in this long: it's let go
+# What a voice client's socket holds that TCP hasn't sent yet, at most (TCP_NOTSENT_LOWAT; Linux and macOS have it):
+# about 2.5 seconds of live voice. The send buffer, which Linux grows with the connection's window (to 4 MB), used to
+# take a slow client's live lines as fast as they came, so they piled up there, where they can't be dropped, and not
+# in the client's backlog (LIVE_BACKLOG), where they can. A recording still goes out as fast as the client takes it.
+VOICE_UNSENT_BYTES = 16384
+LONGEST_REQUEST = 4096
+VOICE_BURST_SECONDS = 0.1  # how often the dump says a slot is carrying voice, at most
+
+
+#
+# MARK: - Packets
+#
+# A DMR data packet is a data header (12 bytes) and the blocks that follow it. The DM-32UV's position is an unconfirmed
+# packet of eight rate-1/2 blocks (12 bytes each): a compressed UDP/IP header, the NMEA sentence, the pad and a CRC-32
+# (Docs/DMR.md, 2.3; ETSI TS 102 361-1 annex B and TS 102 361-3).
+#
+DATA_HEADER_MASK = 0xCCCC
+UDP_PORT_IDS = {1: 5016, 2: 5017}  # a compressed header's port ids: ETSI text messages (UTF-16BE) and LIP
+NMEA_PORT = 10110
+TEXT_PORT = 5016
+# What a position's numbers can be, from a handheld or a vehicle. A number outside these comes from a corrupt or hostile
+# packet (an NMEA checksum is right for about 1 random sentence in 128), and is sent as absent, never clamped: 1e300
+# knots would reach every connected app as a finite JSON number too big for a whole one
+SPEED_KNOTS = (0.0, 2000.0)
+COURSE_DEGREES = (0.0, 360.0)
+ALTITUDE_METRES = (-1000.0, 100000.0)
+RADIO_DATE_SECONDS = 86400  # a radio's date further than this from the receiver's clock isn't its position's time...
+UNSYNCHRONIZED_SECONDS = 366 * 86400  # ...unless it's ahead of a clock not yet synchronized, by up to this (radio_time)
+CLOCK_CHECK_SECONDS = 600  # how long the answer to whether the receiver's clock is synchronized holds
+
+
+def crc16_dmr(data: bytes, mask: int = DATA_HEADER_MASK) -> int:
+    """A data header's or CSBK's CRC over its first ten bytes: CRC-CCITT (polynomial 0x1021, starting at 0), inverted,
+    and XORed with the mask for the kind of block (0xCCCC for a data header, 0xA5A5 for a CSBK)."""
+    crc = 0
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc ^ 0xFFFF ^ mask
+
+
+def crc32_dmr(data: bytes) -> int:
+    """A packet's CRC-32 over its user data and pad: polynomial 0x04C11DB7, starting at 0, no final XOR, most
+    significant bit first, over the bytes with each pair swapped. The packet stores it little-endian (crc32_ok)."""
+    swapped = bytearray(data)
+    for i in range(0, len(swapped) - 1, 2):
+        swapped[i], swapped[i + 1] = swapped[i + 1], swapped[i]
+    crc = 0
+    for byte in swapped:
+        crc ^= byte << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
+    return crc
+
+
+def crc32_ok(data: bytes) -> bool:
+    """Whether a packet's blocks, as dsd-neo dumps them, end with the right CRC-32."""
+    return len(data) > 4 and crc32_dmr(data[:-4]).to_bytes(4, "little") == data[-4:]
+
+
+@dataclass
+class DataHeader:
+    """A data header's fields (ETSI TS 102 361-1, 9.2.6). `pad` is the pad octets of a packet of data blocks, and
+    `blocks` the blocks that follow; for short data (DPF 13 and 14), the appended blocks and the pad bits. `response`
+    is the A bit (a response asked for). `full` is the F bit, which dsd-neo prints as "FINAL" (1, as the DM-32UV sends
+    it) and makes nothing more of: a header with 0 is for part of a message (a fragment that more follow, or a retry
+    of some of its blocks), not a message on its own. Short data has none, and is taken as whole. `fsn` is the
+    fragment sequence number, which nothing here reassembles fragments by."""
+    group: bool
+    response: bool
+    dpf: int
+    sap: int
+    pad: int
+    target: int
+    source: int
+    full: bool
+    blocks: int
+    fsn: int
+    raw: bytes
+
+    @classmethod
+    def parse(cls, data: bytes):
+        """The header in twelve bytes, or None if they aren't twelve or the CRC is wrong."""
+        if len(data) != 12 or crc16_dmr(data[:10], DATA_HEADER_MASK) != int.from_bytes(data[10:12], "big"):
+            return None
+        dpf = data[0] & 0x0F
+        if dpf in (13, 14):
+            blocks = ((data[0] >> 4) & 0x03) << 4 | (data[1] & 0x0F)
+            pad, full, fsn = 0, True, 0
+        else:
+            blocks = data[8] & 0x7F
+            pad = ((data[0] >> 4) & 0x01) << 4 | (data[1] & 0x0F)
+            full, fsn = bool(data[8] & 0x80), data[9] & 0x0F
+        return cls(group=bool(data[0] & 0x80), response=bool(data[0] & 0x40), dpf=dpf, sap=data[1] >> 4, pad=pad,
+                   target=int.from_bytes(data[2:5], "big"), source=int.from_bytes(data[5:8], "big"), full=full,
+                   blocks=blocks, fsn=fsn, raw=bytes(data))
+
+    @property
+    def confirmed(self) -> bool:
+        """Whether its blocks are confirmed ones: a confirmed packet's (DPF 3), or short data's (DPF 13 and 14) when it
+        asks for a response (A), as dsd-neo takes them (dmr_block.c, dmr_dheader_handle_short_data)."""
+        return self.dpf == 3 or (self.dpf in (13, 14) and self.response)
+
+    @property
+    def mnis(self) -> bool:
+        """Whether this is Motorola's MNIS header: a proprietary header (DPF 15) whose own SAP (the first four bits) is
+        1 and whose manufacturer (the second byte) is 0x10. A proprietary header has no source, target, pad or block
+        count of its own, so the fields above mean nothing in one."""
+        return self.dpf == 15 and self.raw[0] >> 4 == 1 and self.raw[1] == 0x10
+
+
+@dataclass
+class UdpCompressed:
+    """SAP 3's compressed UDP/IPv4 header (ETSI TS 102 361-3, table 7.14): a 16-bit IPv4 identification, source and
+    destination address ids (4 bits each), two 7-bit port ids with an opcode bit before each, and the ports a port id
+    of 0 leaves to extended headers (an id of 1 is 5016, ETSI text, and 2 is 5017, LIP). No length or checksum.
+
+    The two opcode bits are 00 for this layout, the only one ETSI defines (table 7.19); the other three are reserved,
+    with no layout published, so a header with one of them is no header this can read, and the packet is data. dsd-neo
+    reads nothing after the identification of one either (dmr_pdu.c, dmr_udp_comp_pdu): read as 00, its bytes made up
+    ports and a payload, and a sentence or a text in it would have become a position or a text."""
+    identification: int
+    source_address: int
+    destination_address: int
+    source_port: int | None
+    destination_port: int | None
+    payload: bytes
+
+    @classmethod
+    def parse(cls, user: bytes):
+        """The header and what follows it in a packet's user data, or None if it's too short to hold them or its opcode
+        is a reserved one."""
+        if len(user) < 5 or (user[3] | user[4]) & 0x80:
+            return None
+        source_id, destination_id = user[3] & 0x7F, user[4] & 0x7F
+        source, destination = UDP_PORT_IDS.get(source_id), UDP_PORT_IDS.get(destination_id)
+        extended = (source_id == 0) + (destination_id == 0)
+        if len(user) < 5 + 2 * extended:
+            return None
+        # a source port id of 0 puts the source port in extended header 1, and the destination's (when its id is 0
+        # too) in extended header 2; a destination id of 0 alone puts it in extended header 1
+        ports = [int.from_bytes(user[5 + 2 * n:7 + 2 * n], "big") for n in range(extended)]
+        if source_id == 0:
+            source = ports.pop(0)
+        if destination_id == 0:
+            destination = ports.pop(0)
+        return cls(identification=int.from_bytes(user[0:2], "big"), source_address=user[2] >> 4,
+                   destination_address=user[2] & 0x0F, source_port=source, destination_port=destination,
+                   payload=bytes(user[5 + 2 * extended:]))
+
+
+def ipv4_udp(user: bytes):
+    """SAP 4's IPv4 and UDP headers: {"source", "destination" (ports), "from", "to" (addresses), "payload"}, or None
+    if it isn't a whole UDP datagram in IPv4. A fragment of a datagram (more fragments to come, or a fragment offset)
+    isn't one: the first holds the start of what was sent, and the rest have no UDP header at all, so their first eight
+    bytes would have made one up. Nor is a datagram whose UDP length runs past the user data, or is shorter than the
+    UDP header: it's cut short, or no UDP header."""
+    if len(user) < 28 or user[0] >> 4 != 4 or user[9] != 17:
+        return None
+    start = (user[0] & 0x0F) * 4
+    if start < 20 or len(user) < start + 8 or user[6] & 0x20 or (user[6] & 0x1F) | user[7]:
+        return None
+    length = int.from_bytes(user[start + 4:start + 6], "big")
+    if not 8 <= length <= len(user) - start:
+        return None
+    return {"source": int.from_bytes(user[start:start + 2], "big"),
+            "destination": int.from_bytes(user[start + 2:start + 4], "big"),
+            "from": ".".join(str(b) for b in user[12:16]), "to": ".".join(str(b) for b in user[16:20]),
+            "payload": bytes(user[start + 8:start + length])}
+
+
+#
+# MARK: - What packets carry
+#
+def utc_text(when: float) -> str:
+    """ISO 8601 in UTC, to the second: 2026-10-30T20:08:33Z"""
+    return datetime.datetime.fromtimestamp(int(when), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def nmea_checksum(body: str) -> int:
+    """The XOR of a sentence's characters between $ and *."""
+    value = 0
+    for character in body:
+        value ^= ord(character)
+    return value
+
+
+def nmea_degrees(value: str, hemisphere: str, most: int, letters: tuple):
+    """NMEA's degrees and minutes ("3338.44236", "N") in signed degrees, or None. `letters` are the axis's two
+    hemispheres, the positive one first: ("N", "S") for a latitude, ("E", "W") for a longitude. A latitude marked E or W
+    (or a longitude N or S) is no position: taking any of the four for either axis made one in another quarter of the
+    world from a sentence whose fields had slipped."""
+    if not re.fullmatch(r"\d{3,5}(\.\d+)?", value or "") or hemisphere not in letters:
+        return None
+    point = value.find(".") if "." in value else len(value)
+    degrees, minutes = int(value[:point - 2]), float(value[point - 2:])
+    if minutes >= 60:
+        return None
+    result = degrees + minutes / 60
+    if result > most:
+        return None
+    return round(-result if hemisphere == letters[1] else result, 7)
+
+
+NMEA_NUMBER = re.compile(r"-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
+
+
+def within(number: float, limits: tuple):
+    """`number` if it lies within `limits` (least, most), or None (NaN lies within nothing)."""
+    return number if limits[0] <= number <= limits[1] else None
+
+
+def finite(value) -> bool:
+    """Whether a value from JSON is a number a line can carry: json.loads takes NaN and Infinity too, which
+    json.dumps(allow_nan=False) refuses."""
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+
+
+def nmea_number(value: str, limits: tuple):
+    """A sentence's number ("0.58", "-31.0") within `limits`, or None: a plain decimal only, as NMEA writes them.
+    float() would take "nan", "inf", "1e300" and "1_000" too, which json.dumps(allow_nan=False) refuses (it raised in
+    the main loop, and the service and its hour of voice went with it) or which are too big for the app's whole
+    numbers."""
+    if not NMEA_NUMBER.fullmatch(value or ""):
+        return None
+    return within(float(value), limits)
+
+
+_clock = {"tick": None, "synchronized": False}
+
+
+def clock_synchronized(tick: float | None = None) -> bool:
+    """Whether the receiver's clock is kept right (receiver.clock_synchronized: timedatectl, a process of its own),
+    asked at most every CLOCK_CHECK_SECONDS. Only a radio's date that disagrees with the receiver's clock asks
+    (radio_time), which a radio whose date is right never does."""
+    tick = time.monotonic() if tick is None else tick
+    if _clock["tick"] is None or tick - _clock["tick"] >= CLOCK_CHECK_SECONDS:
+        _clock.update(tick=tick, synchronized=receiver.clock_synchronized())
+    return _clock["synchronized"]
+
+
+def radio_time(stamp: float, now: float, synchronized=None):
+    """A radio's date and time (an RMC's, as a timestamp), as the position's "time", or None when it can't be right:
+    more than a day from the receiver's clock, `now`. A GPS whose week number has rolled over gives a date 19.6 years
+    back (1,024 weeks; the time of day is still right), and RMC's two-digit year, read as 2000 and up, puts an old one
+    decades ahead. Then the position goes with no "time", and the app dates it by "received", as it dates every line.
+
+    The receiver's clock is the one to doubt only while it isn't synchronized (`synchronized()`, clock_synchronized by
+    default, says): a Pi has no clock of its own, and boots at the time it last saved, behind, until NTP sets it. A
+    radio's date ahead of it by up to a year is right then, and one behind it by more than a day still can't be."""
+    if abs(stamp - now) <= RADIO_DATE_SECONDS:
+        return stamp
+    if now < stamp <= now + UNSYNCHRONIZED_SECONDS and not (synchronized or clock_synchronized)():
+        return stamp
+    return None
+
+
+def nmea_position(sentence: str, now: float | None = None, synchronized=None):
+    """A position from an RMC or GGA sentence: {"latitude", "longitude", "speed" (knots), "course" (degrees true),
+    "time" (the radio's, radio_time), "fix", "checksum"} for RMC, or "altitude" (metres) and "satellites" in place of
+    speed and course for GGA; None for anything else, a sentence without coordinates or at 0, 0, or one without its
+    checksum. "checksum" is "ok", "gn" (right only for the talker GN, which the DM-32UV's GNSS chip writes and the
+    radio renames GP without fixing the checksum) or "bad": a sentence comes here only from a packet whose CRC-32 is
+    right (packet_line), which vouches for its bytes as its checksum can't, so a wrong checksum is said, not refused.
+
+    A sentence ends with its checksum ("*62"), so one without it is cut short (a fragment of a packet, or a radio's
+    buffer sent part written) and no position, even when the CRC-32 vouches for the bytes: the fields after the cut
+    are lost, and those before it may be too. 0, 0 is where a GPS without a fix puts a radio (a void RMC with zeros for
+    its coordinates), off the coast of Africa, and no radio's position."""
+    text = (sentence or "").strip().strip("\x00").strip()
+    match = re.fullmatch(r"\$([A-Z]{2})(RMC|GGA),([^*]*)\*([0-9A-Fa-f]{2})", text)
+    if not match:
+        return None
+    kind, given = match.group(2), int(match.group(4), 16)
+    body = text[1:].split("*")[0]
+    if nmea_checksum(body) == given:
+        checksum = "ok"
+    elif nmea_checksum("GN" + body[2:]) == given:
+        checksum = "gn"
+    else:
+        checksum = "bad"
+    fields = match.group(3).split(",")
+    fields += [""] * (12 - len(fields))
+    now = time.time() if now is None else now
+
+    if kind == "RMC":
+        latitude = nmea_degrees(fields[2], fields[3], 90, ("N", "S"))
+        longitude = nmea_degrees(fields[4], fields[5], 180, ("E", "W"))
+        if latitude is None or longitude is None or (latitude == 0 and longitude == 0):
+            return None
+        when = None
+        if re.fullmatch(r"\d{6}(\.\d+)?", fields[0]) and re.fullmatch(r"\d{6}", fields[8]):
+            t, d = fields[0], fields[8]
+            try:
+                stamp = datetime.datetime(2000 + int(d[4:6]), int(d[2:4]), int(d[0:2]), int(t[0:2]), int(t[2:4]),
+                                          int(t[4:6]), tzinfo=datetime.timezone.utc).timestamp()
+            except ValueError:
+                stamp = None
+            stamp = radio_time(stamp, now, synchronized) if stamp is not None else None
+            when = utc_text(stamp) if stamp is not None else None
+        # (a fix is status A, unless the mode NMEA 2.3 added, the twelfth field, says N: the data isn't valid)
+        return {"latitude": latitude, "longitude": longitude, "speed": nmea_number(fields[6], SPEED_KNOTS),
+                "course": nmea_number(fields[7], COURSE_DEGREES), "time": when,
+                "fix": fields[1] == "A" and fields[11] != "N", "checksum": checksum}
+
+    latitude = nmea_degrees(fields[1], fields[2], 90, ("N", "S"))
+    longitude = nmea_degrees(fields[3], fields[4], 180, ("E", "W"))
+    if latitude is None or longitude is None or (latitude == 0 and longitude == 0):
+        return None
+    when = None
+    if re.fullmatch(r"\d{6}(\.\d+)?", fields[0]):
+        # GGA has no date: the receiver's, or the day either side of it, whichever puts the time nearest now
+        t = fields[0]
+        today = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+        try:
+            moment = today.replace(hour=int(t[0:2]), minute=int(t[2:4]), second=int(t[4:6]), microsecond=0)
+            stamp = min((moment.timestamp() + days * 86400 for days in (-1, 0, 1)), key=lambda s: abs(s - now))
+            when = utc_text(stamp)
+        except ValueError:
+            when = None
+    satellites = int(fields[6]) if fields[6].isdigit() else None
+    return {"latitude": latitude, "longitude": longitude, "altitude": nmea_number(fields[8], ALTITUDE_METRES),
+            "satellites": satellites, "time": when, "fix": fields[5] not in ("", "0"), "checksum": checksum}
+
+
+ASCII_TEXT = frozenset(b"\t\n\r" + bytes(range(0x20, 0x7F)))
+
+
+def utf16_text(payload: bytes):
+    """An ETSI text message's words, or None if they don't read as text. ETSI's are UTF-16BE, as dsd-neo reads them
+    (dmr_pdu.c, port 5016), and nearly any bytes are UTF-16 of a kind, so it takes more than decoding:
+
+    - Byte-swapped (UTF-16LE, as Motorola's TMS on port 4007 is): Latin text reads as CJK in big-endian, every
+      character's second byte 0 ("Hi" is 48 00 69 00, read as 䠀椀). When most of the characters, at least two, are
+      like that, it's read little-endian. (A big-endian message made mostly of U+4E00, 一, would be misread, and only
+      that.)
+    - Every character printable, white space (U+3000, the ideographic space, isn't "printable") or a format character
+      (the zero-width joiner in an emoji). It was 80% printable, which random bytes passed more often than not as
+      CJK at a short message's length (64% of 20 bytes; now 19%, and 4% of 40).
+    - Not four characters or more made of nothing but ASCII's bytes: that's 8-bit text or bytes of some other kind,
+      each pair read as a CJK character ("ABCD" as 䅂䍄). Chinese has many characters whose two bytes are both ASCII's
+      (你好, "hello", is 4F 60 59 7D), but few messages of four or more made only of them.
+    """
+    data = payload[:len(payload) // 2 * 2]
+    while data.endswith(b"\x00\x00"):
+        data = data[:-2]
+    units = len(data) // 2
+    swapped = sum(1 for n in range(0, len(data), 2) if data[n] and not data[n + 1])
+    little = swapped >= 2 and swapped * 2 > units
+    if not little and units >= 4 and all(byte in ASCII_TEXT for byte in data):
+        return None
+    text = data.decode("utf-16-le" if little else "utf-16-be", "replace").strip("\x00").strip()
+    if not text or "�" in text:
+        return None
+    readable = all(c.isprintable() or c.isspace() or unicodedata.category(c) == "Cf" for c in text)
+    return text if readable else None
+
+
+# The positions dsd-neo decodes itself (Motorola LRRP, ETSI LIP, GPS embedded in a voice call, NMEA over UDT), as it
+# writes them in an event row's "gps": "GPS: 33.64070°N 84.42771°W Err: 2m", "LIP: 33.64070°N 84.42771°W; Err: 2m;
+# Spd: 12 km/h; Dir: 90°", "GPS: (33.640706°, -84.427715°)", "GPS: 33.640700°N -84.427710°W (33.640700, -84.427710)
+# Current Fix" (signed and lettered both: whichever form is read gives the same). Without a UTF-8 locale it writes
+# " deg" for the °.
+DSD_GPS = re.compile(
+    r"(?P<lat>\d{1,2}(?:\.\d+)?)\s*(?:°| ?deg)?\s*(?P<ns>[NS])[\s,;]+(?P<lon>\d{1,3}(?:\.\d+)?)\s*(?:°| ?deg)?\s*"
+    r"(?P<ew>[EW])"
+    r"|\(\s*(?P<slat>-?\d{1,2}(?:\.\d+)?)\s*(?:°| ?deg)?\s*,\s*(?P<slon>-?\d{1,3}(?:\.\d+)?)\s*(?:°| ?deg)?\s*\)")
+
+
+def dsd_gps_text(text: str):
+    """A position from dsd-neo's "gps" text: {"latitude", "longitude"} and, where it says, "speed" (knots), "course"
+    and "fix"; None if it holds no position (or 0, 0), or one whose error the radio says is over 200 km ("Err: >200km")
+    or doesn't know ("Unknown Pos Err"): no position to put on a map (dsd_gps.c writes these for LIP's and embedded
+    GPS's position error 6 and 7). One kind of embedded GPS says "Current Fix" or "Last Fix", the last a fix the radio
+    says has expired: "fix" is true or false for those, as RMC's status is, and left out for the rest."""
+    if re.search(r"Err: >200km|Unknown Pos Err", text or ""):
+        return None
+    match = DSD_GPS.search(text or "")
+    if not match:
+        return None
+    if match.group("lat"):
+        latitude = float(match.group("lat")) * (-1 if match.group("ns") == "S" else 1)
+        longitude = float(match.group("lon")) * (-1 if match.group("ew") == "W" else 1)
+    else:
+        latitude, longitude = float(match.group("slat")), float(match.group("slon"))
+    if abs(latitude) > 90 or abs(longitude) > 180 or (latitude == 0 and longitude == 0):
+        return None
+    position = {"latitude": round(latitude, 7), "longitude": round(longitude, 7)}
+    # (within the same limits as NMEA's: a long enough run of digits is infinite as a float)
+    speed = re.search(r"Spd:\s*(\d+(?:\.\d+)?)\s*km/h", text)
+    knots = within(float(speed.group(1)) / 1.852, SPEED_KNOTS) if speed else None
+    if knots is not None:
+        position["speed"] = round(knots, 2)
+    course = re.search(r"Dir:?\s*(\d+(?:\.\d+)?)", text)
+    degrees = within(float(course.group(1)), COURSE_DEGREES) if course else None
+    if degrees is not None:
+        position["course"] = degrees
+    fix = re.search(r"\b(Current|Last) Fix\b", text)
+    if fix:
+        position["fix"] = fix.group(1) == "Current"
+    return position
+
+
+#
+# MARK: - dsd-neo's dump
+#
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ANSI_RESET = "\x1b[0m"  # after the last line of a packet's dump
+
+
+@dataclass
+class Packet:
+    """A data packet as dsd-neo dumps it: its header, the bytes of its blocks (user data, pad and CRC-32), the slot
+    (1 or 2), the colour code it was heard with (None if it wasn't decoded), whether dsd-neo said its CRC-32 was wrong,
+    dsd-neo's words for it ("IP ID: 0001; Opcode: 0; ..."), and the proprietary header (DPF 15) that came after the
+    data header, if one did."""
+    slot: int
+    header: DataHeader
+    data: bytes
+    color_code: int | None
+    flagged: bool = False
+    summary: str | None = None
+    proprietary: DataHeader | None = None
+
+
+class DumpParser:
+    """dsd-neo's -Z dump, a line at a time, into the data packets whose bytes it shows, what's on the air, the dongle's
+    level and the colour code. feed() returns [("packet", Packet), ("air", decoded), ("clip", percent), ("hot", peak
+    dBFS), ("color", code), ("voice", slot)]: "air" for each burst dsd-neo syncs to (and each AMBE frame of speech),
+    decoded when it's a voice header, CSBK or data header whose CRC passed, so the clip guard can tell a transmission
+    going on, and whether it decoded; "voice" for each voice burst on a repeater's output (BS mode), whose sync line
+    says the slot ("Sync: +DMR  slot1  [SLOT2] | Color Code=01 | VC3"), so the voice can tell which slot dsd-neo's
+    audio came from when only one of two calls is speaking.
+
+    A packet is a "Slot N Data Header" line, then "DMR PDU Payload [82][3A]...[97]" (the header's twelve bytes, which
+    this checks itself), then, once its blocks are in, "Slot N - Multi Block PDU Message" (after "Slot N - Multi Block
+    PDU Message CRC32 ERR" when dsd-neo's CRC check failed) and lines of hex, the last ending with ANSI's reset. The
+    colour code comes from each "Sync: ... | Color Code=01 | ..." line ("XX" when it isn't known yet). Everything else
+    (the AMBE frames' bytes, CSBKs' contents, the bursts themselves) is passed over.
+
+    dsd-neo prints "Slot N Data Header" for two more kinds of header, which aren't a packet's data header. A
+    proprietary header (DPF 15: Motorola's MNIS, or an encryption header with its key and MI) comes after the data
+    header, as the first of the blocks that header counts, and has no source, target, SAP or pad of its own: dsd-neo
+    goes on with the data header's (dmr_block.c, dmr_dheader_classified), and so does this, keeping the proprietary
+    header beside it for the packet. It extends nothing when no data header is waiting. A response header (DPF 1), a
+    radio's answer to a confirmed packet, takes the slot as any header does in dsd-neo, which starts over at each one;
+    the blocks a selective ACK appends to it are retry flags, which dsd-neo never hands to a SAP's decoder
+    (dmr_block_type1_handle_response_data), and they're no packet's user data here either: nothing is made of them."""
+
+    def __init__(self):
+        self.color_code = None
+        self.header_slot = None  # a "Data Header" line came, for this slot: its payload line is next
+        self.headers = {}  # slot: (DataHeader, colour code, proprietary DataHeader or None), awaiting the blocks
+        self.flagged = set()  # slots whose packet dsd-neo said had a bad CRC-32
+        self.summary = None
+        self.collecting = None  # (slot, [hex lines])
+
+    def feed(self, raw: str) -> list:
+        line = ANSI.sub("", raw).strip()
+        events = []
+        if self.collecting is not None:
+            if re.fullmatch(r"(?:[0-9A-F]{2}){1,12}", line):
+                self.collecting[1].append(line)
+                if ANSI_RESET in raw:
+                    events += self._finish()
+                return events
+            events += self._finish()
+
+        match = re.search(r"Color Code=(\d+|XX)", line)
+        if "Sync:" in line and match:
+            code = int(match.group(1)) if match.group(1).isdigit() else None
+            if code is not None and code != self.color_code:
+                self.color_code = code
+                events.append(("color", code))
+            voice = re.search(r"\[SLOT([12])\][^|]*\|[^|]*\| VC\d", line)
+            if voice:
+                events.append(("voice", int(voice.group(1))))
+            events.append(("air", False))
+            return events
+        if line.startswith("AMBE "):
+            return [("air", False)]
+        if "CRC ERR" not in line and (re.search(r"\bSLOT \d TGT=\d+ SRC=\d+", line) or "Preamble CSBK" in line):
+            return [("air", True)]
+        match = re.search(r"\bSlot (\d) Data Header\b", line)
+        if match:
+            self.header_slot = int(match.group(1))
+            return events
+        match = re.search(r"DMR PDU Payload ((?:\[[0-9A-F]{2}\])+)", line)
+        if match:
+            if self.header_slot is not None:
+                slot = self.header_slot
+                header = DataHeader.parse(bytes.fromhex(match.group(1).replace("[", "").replace("]", "")))
+                if header is None:
+                    # (a header whose CRC is wrong can't be trusted for the packet's source, target or pad, nor, as a
+                    # proprietary header, to be one: the packet waiting goes with it)
+                    self.headers.pop(slot, None)
+                elif header.dpf == 15:
+                    waiting = self.headers.get(slot)
+                    if waiting and waiting[0].dpf != 1:
+                        self.headers[slot] = (waiting[0], waiting[1], header)
+                    events.append(("air", True))
+                else:
+                    self.headers[slot] = (header, self.color_code, None)
+                    self.flagged.discard(slot)
+                    self.summary = None
+                    events.append(("air", True))
+                self.header_slot = None
+            return events
+        match = re.search(r"\bSlot (\d) - Multi Block PDU Message( CRC32 ERR)?$", line)
+        if match:
+            slot = int(match.group(1))
+            if match.group(2):
+                self.flagged.add(slot)
+            else:
+                self.collecting = (slot, [])
+            return events
+        match = re.search(r"RF Level CLIP (\d+(?:\.\d+)?)%", line)
+        if match:
+            events.append(("clip", float(match.group(1))))
+            return events
+        match = re.search(r"RF Level HOT peak (-?\d+(?:\.\d+)?) dBFS", line)
+        if match:
+            events.append(("hot", float(match.group(1))))
+            return events
+        if line.startswith("IP ID:"):
+            self.summary = line
+        elif self.summary and line.startswith(("Src Port Idx", "Dst Port Idx")):
+            self.summary += " " + line
+        return events
+
+    def _finish(self) -> list:
+        slot, lines = self.collecting
+        self.collecting = None
+        header, color_code, proprietary = self.headers.pop(slot, (None, None, None))
+        flagged = slot in self.flagged
+        self.flagged.discard(slot)
+        summary, self.summary = self.summary, None
+        if header is None or header.dpf == 1 or not lines:
+            return []
+        data = bytes.fromhex("".join(lines))
+        if proprietary is not None and proprietary.mnis:
+            # dsd-neo keeps an MNIS header's first ten bytes ahead of the blocks that follow it, and dumps as many bytes
+            # as the data header's blocks would hold, the proprietary header among them: the ten bytes, the blocks,
+            # then zeros to the end of a block (dmr_block.c, dmr_dheader_handle_moto_p_head and
+            # dmr_block_type1_log_crc_and_payload). Any other proprietary header isn't kept: the dump is the blocks.
+            size = len(data) // header.blocks if header.blocks else 0
+            end = len(data) - size + 10 if size >= 10 and size * header.blocks == len(data) else len(data)
+            data = data[10:end]
+        return [("packet", Packet(slot=slot, header=header, data=data,
+                                  color_code=color_code if color_code is not None else self.color_code,
+                                  flagged=flagged, summary=summary, proprietary=proprietary))]
+
+
+def packet_line(packet: Packet, now: float) -> dict:
+    """The feed's line for a packet: a "position" (an NMEA sentence, on UDP port 10110 or plainly one), a "text" (an
+    ETSI text message on port 5016), or "data" with the bytes in hex for anything else. Only a whole packet (not a
+    fragment of one) whose CRC-32 is right becomes a position or a text. "crc" is "ok", "bad" (the CRC-32 is wrong,
+    or dsd-neo said it was, or the dump is missing some of its blocks: sent for diagnosis) or "unchecked" (a packet
+    after Motorola's MNIS header, whose CRC-32 this can't check). A packet after a proprietary header is always data,
+    with that header's twelve bytes as "proprietary"; its source, target, SAP and pad are its data header's."""
+    header, data = packet.header, packet.data
+    base = {"source": header.source, "target": header.target, "group": header.group, "slot": packet.slot,
+            "colorCode": packet.color_code}
+    # Every layout is checked the same way. dsd-neo takes a confirmed block's serial number and CRC-9 off before it
+    # keeps the block (dmr_dburst.c, each profile's pdu_start), so the dump of any packet, rate 1/2, 3/4 or 1,
+    # confirmed or not, is its user data, pad and CRC-32, and dsd-neo's own check covers those same bytes
+    # (dmr_block.c, dmr_block_type1_update_crc). A dump missing a block fails it, and so does a corrupt one: an NMEA
+    # checksum is right for about 1 random sentence in 128, and a text has no check of its own. dsd-neo's "CRC32 ERR"
+    # makes a packet bad as well, whatever this makes of the dump. The one packet this can't check is one after
+    # Motorola's MNIS header: its CRC-32 covers seven of that header's bytes and leaves out the byte before it, a span
+    # of Motorola's own that it doesn't publish (dsd-neo uses it for one MNIS opcode, 2), so it goes unchecked unless
+    # dsd-neo flagged it. After any other proprietary header the dump is the blocks alone, checked the ordinary way,
+    # as dsd-neo checks them.
+    proprietary = packet.proprietary
+    if proprietary is not None and proprietary.mnis:
+        crc = "bad" if packet.flagged else "unchecked"
+    elif crc32_ok(data) and not packet.flagged:
+        crc = "ok"
+    else:
+        crc = "bad"
+    body = data[:-4] if len(data) > 4 else data
+    # (a header counting as much pad as there are bytes, or more, leaves no user data: the pad isn't sent as if it were)
+    user = body[:len(body) - min(header.pad, len(body))]
+
+    # (what follows a proprietary header is MNIS, encrypted or a manufacturer's own, whatever SAP its data header
+    # names: no UDP header to read, nor a sentence or a text)
+    ports, payload = None, user
+    if proprietary is None and header.sap == 3:
+        compressed = UdpCompressed.parse(user)
+        if compressed:
+            ports, payload = (compressed.source_port, compressed.destination_port), compressed.payload
+    elif proprietary is None and header.sap == 4:
+        datagram = ipv4_udp(user)
+        if datagram:
+            ports, payload = (datagram["source"], datagram["destination"]), datagram["payload"]
+
+    # (a header whose F bit is 0 is for part of a message, a fragment or a retry of some of its blocks, which this
+    # doesn't put together: data, whatever its bytes would make, as a sentence or a text cut short would mislead.
+    # dsd-neo makes nothing of the bit either; the DM-32UV's packets have it set)
+    if crc == "ok" and proprietary is None and header.full:
+        if (ports and NMEA_PORT in ports) or re.match(rb"\$[A-Z]{2}(RMC|GGA),", payload):
+            sentence = payload.split(b"\x00")[0].decode("ascii", "replace").strip().splitlines()
+            position = nmea_position(sentence[0], now=now) if sentence else None
+            if position:
+                checksum = position.pop("checksum")
+                # (the port it came on is 10110 whichever end has it; another, for a sentence on its own)
+                port = NMEA_PORT if ports and NMEA_PORT in ports else ports[1] if ports else None
+                return {"type": "position", **base, **position, "via": "udp", "port": port, "sentence": sentence[0],
+                        "checksum": checksum}
+        if ports and ports[1] == TEXT_PORT:
+            text = utf16_text(payload)
+            if text:
+                return {"type": "text", **base, "text": text, "via": "udp", "port": TEXT_PORT}
+    line = {"type": "data", **base, "sap": header.sap, "dpf": header.dpf, "confirmed": header.confirmed,
+            "blocks": header.blocks, "crc": crc,
+            "udp": {"source": ports[0], "destination": ports[1]} if ports else None,
+            "payload": user.hex().upper(), "header": header.raw.hex().upper(), "summary": packet.summary}
+    if proprietary is not None:
+        line["proprietary"] = proprietary.raw.hex().upper()
+    return line
+
+
+#
+# MARK: - Calls
+#
+CALL_ACTIVE, CALL_ENDED, CALL_IDLE = 2, 3, 1  # dsd-neo's call-line states
+KIND_GROUP, KIND_PRIVATE, KIND_DATA = 2, 3, 4  # dsd-neo's call kinds
+CATEGORY_VOICE = 2  # an event row's for a call (data's is 3)
+LATE_ROW_SECONDS = 30  # an event row this soon after a call ended without one belongs to it
+PLAUSIBLE_SECONDS = 300  # dsd-neo's times this far from the receiver's aren't (an I/Q replay starts in 2000)
+REACQUIRE_SECONDS = 1.0  # a call's end waits this long for dsd-neo to pick the same transmission up again
+
+
+def row_key(row: dict) -> tuple:
+    """Which of dsd-neo's event rows a row is, which an update to it says again: its ring, slot and push."""
+    return row.get("ring"), row.get("slot"), row.get("push")
+
+
+def row_group(row: dict):
+    """Whether an event row's call or packet was to a group (its "gi" 0) or private (1), or None if it doesn't say."""
+    return row["gi"] == 0 if row.get("gi") in (0, 1) else None
+
+
+def row_color_code(row: dict):
+    """An event row's colour code, or None: its access code, when that's a DMR colour code (kind 1)."""
+    return row["access_code"] if row.get("access_code_kind") == 1 and isinstance(row.get("access_code"), int) else None
+
+
+class CallTracker:
+    """dsd-neo's API lines in, the feed's call lines out (without "received"). A start when a slot first shows a call
+    (state 2) with a new source and target; the call over when the slot goes ended or idle (3 or 1), or is left out,
+    or dsd-neo commits the call's event row, whichever comes first, taking the row's fields (colour code, group or
+    private, encryption, talker alias, emergency, priority) when it came, those it has; its end REACQUIRE_SECONDS
+    after that (tick(), or the next line), with the time it was over, unless the slot shows the same call again first;
+    an update when a row comes for a call already ended, or changes later ("update": true, usually a talker alias).
+    Data packets aren't calls. Slots are 1 and 2 here (dsd-neo counts from 0); a source of 0 (a late entry that never
+    decoded its header, or a row that doesn't say) is null, and matches any. `color_code` is the dump's latest, for a
+    call's start; `rf(tick)` the latest reading of the signal, or None. Each line in comes with both clocks: `now`, the
+    receiver's, for the start and end the lines give (and for checking the row's own times against), and `tick`, the
+    monotonic clock, for the end's wait, how late a row may be, and the duration, which the receiver's clock being set
+    while a call goes on or its end waits doesn't change.
+
+    Why an end waits. dsd-neo ends a call it loses (the signal fades and it finds no sync for 0.4 s), and if the same
+    source and target come back within half a second it carries on with the same transmission: it shows the slot ended
+    then active again, and folds the second part into the first part's event row, sending that row again as an update
+    with the later end (call_state.c, call_state_reacquires_ended_epoch, DSD_CALL_REACQUIRE_GAP_S; dsd_events.c,
+    watchdog_event_merge_stamps). Ended at once, that was two calls here, and the first one's update then said it ran
+    to the end of the second. Waiting, the slot showing the same call again takes it back up: one call, one voice
+    (the voice keeps the call's recording open, and its live voice goes on, for as long as the end waits), one end
+    with the later time. Another call on the slot ends it at once, at the time it was over.
+
+    Why a second. dsd-neo takes a call back up only within half a second of ending it, and only when it ended for want
+    of sync (or on a terminator whose link control didn't check out, and then only from a voice frame with no identity
+    of its own, within a quarter of a second); never after a terminator that checked out, which is how a radio ends a
+    transmission. Its call lines come four times a second, so the call showing again reaches here within three
+    quarters of a second of its end doing so, and a second leaves room for a busy Pi. The API doesn't say why a call
+    ended, so this can't tell a fade from a radio letting go of its PTT: the same radio keying up again to the same
+    talkgroup within the second is one call here, where dsd-neo makes two (and one, too, if the first ended in a fade
+    inside its half second). Its second event row, a new one, then ends the call, which keeps the start it had, as
+    dsd-neo keeps a merged row's (the start of record never moves; the end is the latest). A longer wait would make
+    one call of more of what dsd-neo keeps apart, and hold every call's end back longer; the dump's terminator could
+    tell the two apart, but it comes on another stream, in its own time."""
+
+    def __init__(self, rf=lambda tick: None):
+        self.rf = rf
+        self.color_code = None
+        self.active = {}  # slot: call, going on, or over ("ended" and "over" set) and its end waiting
+        self.ended = collections.deque(maxlen=32)  # calls ended lately, for their rows and updates
+        self.counter = 0
+
+    def feed(self, message: dict, now: float, tick: float) -> list:
+        lines = self.tick(now, tick)
+        kind = message.get("type")
+        if kind == "call" and isinstance(message.get("slots"), list):
+            return lines + self._slots(message["slots"], now, tick)
+        if kind == "event" and isinstance(message.get("row"), dict):
+            return lines + self._row(message["row"], bool(message.get("update")), now, tick)
+        return lines
+
+    def tick(self, now: float, tick: float) -> list:
+        """The ends of the calls that have been over REACQUIRE_SECONDS."""
+        over = [slot for slot, call in self.active.items()
+                if "over" in call and tick - call["over"] >= REACQUIRE_SECONDS]
+        return [self._end(slot, now, tick) for slot in over]
+
+    @staticmethod
+    def _same(call: dict, source, target) -> bool:
+        """Whether a source and target are the call's: its target, and its source or either one not known."""
+        return call["target"] == target and (call["source"] is None or source is None or call["source"] == source)
+
+    def _slots(self, slots: list, now: float, tick: float) -> list:
+        lines = []
+        seen = set()
+        for entry in slots:
+            if not isinstance(entry, dict) or not isinstance(entry.get("slot"), int):
+                continue
+            slot = entry["slot"] + 1
+            state = entry.get("state")
+            seen.add(slot)
+            call = self.active.get(slot)
+            if state == CALL_ACTIVE and entry.get("kind") != KIND_DATA:
+                source = entry.get("ota_source_id") or None
+                target = entry.get("tg_id")
+                if call and self._same(call, source, target):
+                    # (the same call going on: its source decoded late, or taken back up while its end waited)
+                    call.pop("ended", None)
+                    call.pop("over", None)
+                    if call["source"] is None and source:
+                        call["source"] = source
+                    call["rf"] = self.rf(tick) or call["rf"]
+                    continue
+                if call:
+                    lines.append(self._end(slot, now, tick))
+                lines.append(self._start(slot, entry, source, target, now, tick))
+            elif call and state in (CALL_ENDED, CALL_IDLE):
+                self._over(slot, now, tick)
+        for slot in [s for s in self.active if s not in seen]:
+            self._over(slot, now, tick)
+        return lines
+
+    def _start(self, slot: int, entry: dict, source, target, now: float, tick: float) -> dict:
+        self.counter += 1
+        kind = entry.get("kind")
+        call = {"call": f"{int(now)}-{self.counter}", "source": source, "target": target,
+                "group": True if kind == KIND_GROUP else False if kind == KIND_PRIVATE else None, "slot": slot,
+                "colorCode": self.color_code, "started": now, "began": tick, "encrypted": bool(entry.get("enc")),
+                "algorithm": entry.get("algid") or 0, "keyId": entry.get("kid") or 0, "talkerAlias": None,
+                "emergency": bool(entry.get("emergency")), "priority": entry.get("priority") or 0,
+                "rf": self.rf(tick), "rows": set()}
+        self.active[slot] = call
+        return {"type": "call", "state": "start", "call": call["call"], "source": source, "target": target,
+                "group": call["group"], "slot": slot, "colorCode": call["colorCode"], "start": utc_text(now),
+                "encrypted": call["encrypted"]}
+
+    def _over(self, slot: int, now: float, tick: float, row: dict | None = None):
+        """The slot's call is over (its row, if one came): its end waits, from the first time it was said to be.
+        "ended" is when on the receiver's clock, for the end the line gives, and "over" when on the monotonic one."""
+        call = self.active[slot]
+        call.setdefault("ended", now)
+        call.setdefault("over", tick)
+        if row:
+            self._take_row(call, row, now)
+
+    def _end(self, slot: int, now: float, tick: float) -> dict:
+        call = self.active.pop(slot)
+        call.setdefault("ended", now)
+        call.setdefault("over", tick)
+        self.ended.append(call)
+        return self._line(call, "end")
+
+    def _line(self, call: dict, state: str) -> dict:
+        line = {"type": "call", "state": state, "call": call["call"], "source": call["source"],
+                "target": call["target"], "group": call["group"], "slot": call["slot"], "colorCode": call["colorCode"],
+                "start": utc_text(call.get("rowStart") or call["started"]),
+                "end": utc_text(call.get("rowEnd") or call["ended"]),
+                "duration": round(call["over"] - call["began"], 1), "encrypted": call["encrypted"],
+                "algorithm": call["algorithm"], "keyId": call["keyId"], "talkerAlias": call["talkerAlias"],
+                "emergency": call["emergency"], "priority": call["priority"]}
+        if call["rf"]:
+            line["rf"] = call["rf"]
+        return line
+
+    def _take_row(self, call: dict, row: dict, now: float):
+        """What an event row says, and only that: a row without "enc", say, leaves the call as encrypted as it was."""
+        call["rows"].add(row_key(row))
+        code, group = row_color_code(row), row_group(row)
+        if code is not None:
+            call["colorCode"] = code
+        if group is not None:
+            call["group"] = group
+        if row.get("source_id") and not call["source"]:
+            call["source"] = row["source_id"]
+        if isinstance(row.get("enc"), int):
+            call["encrypted"] = bool(row["enc"])
+        if isinstance(row.get("enc_alg"), int):
+            call["algorithm"] = row["enc_alg"]
+        if isinstance(row.get("enc_key"), int):
+            call["keyId"] = row["enc_key"]
+        call["talkerAlias"] = row.get("alias") or call["talkerAlias"] or None
+        if isinstance(row.get("emergency"), int):
+            call["emergency"] = bool(row["emergency"])
+        if isinstance(row.get("priority"), int):
+            call["priority"] = row["priority"]
+        # the row's start and end, which dsd-neo takes from the receiver's clock while live (an I/Q replay's start in
+        # 2000), so only when they agree with it; the duration is the receiver's own measure, to a tenth of a second.
+        # The first start stays and the latest end wins, as in dsd-neo's merged rows: a call taken back up after a new
+        # row of its second part keeps its first part's start
+        start, end = row.get("event_start_time"), row.get("event_time")
+        if isinstance(start, int) and isinstance(end, int) and 0 <= end - start <= 3600 and \
+                abs(end - call.get("ended", now)) <= PLAUSIBLE_SECONDS:
+            call.setdefault("rowStart", start)
+            call["rowEnd"] = max(call.get("rowEnd", end), end)
+
+    def _row(self, row: dict, update: bool, now: float, tick: float) -> list:
+        if row.get("category") != CATEGORY_VOICE or not isinstance(row.get("slot"), int):
+            return []
+        slot, key = row["slot"] + 1, row_key(row)
+        source, target = row.get("source_id") or None, row.get("target_id")
+        call = self.active.get(slot)
+        # the slot's call (going on, or its end waiting): its row by who it's from and to, or one of its rows again
+        # (dsd-neo's update to the row of a call it took back up, which is this one's too)
+        if call and (key in call["rows"] or (not update and self._same(call, source, target))):
+            self._over(slot, now, tick, row)
+            return []
+        # a call already ended: by the row's key, or one that ended lately without a row
+        for ended in reversed(self.ended):
+            if key in ended["rows"] or (not ended["rows"] and ended["slot"] == slot and
+                                        self._same(ended, source, target) and
+                                        tick - ended["over"] <= LATE_ROW_SECONDS):
+                self._take_row(ended, row, now)
+                return [self._line(ended, "update")]
+        if update:
+            return []
+        # a call too short for the call lines to have shown it, after whatever call the slot had (dsd-neo has moved on
+        # from that one: a slot carries a call at a time), which ends first, so its voice is its own
+        lines = [self._end(slot, now, tick)] if call else []
+        group = row_group(row)
+        kind = None if group is None else KIND_GROUP if group else KIND_PRIVATE
+        lines.append(self._start(slot, {"kind": kind, "enc": row.get("enc")}, source, target, now, tick))
+        self._over(slot, now, tick, row)
+        return lines
+
+
+#
+# MARK: - Gain
+#
+class ClipGuard:
+    """DMR_GAIN=auto: AirBear's guard against a nearby radio overloading the dongle, which dsd-neo reports ("RF Level
+    CLIP 40.6%") and never acts on, and which the tuner's own AGC makes worse. dsd-neo says so once as a transmission
+    starts clipping, and again every 10 seconds while it goes on, each time with what one moment (about 13 ms) clipped.
+
+    It works transmission by transmission. Anything on the air (a burst dsd-neo synced to, a call, a packet, a level
+    warning) starts or continues one, and 1.5 seconds of nothing ends it; then it's judged. One that clipped by 20 % or
+    more and decoded nothing lowers the gain 6 dB (on 23 October, 40.6 % at 20 dB decoded nothing), and so do two that
+    clipped that much within ten minutes, though they decoded; anything less is left alone (5.7 % at 8 dB, and 0.2 % at
+    2.7 dB, decoded cleanly on 30 October). It never goes below 8 dB, the gain that decoded the owner's handheld a few
+    rooms away with only light clipping, so it never makes the receiver deaf to every other radio for one; a radio
+    right beside the antenna wants a fixed gain (3 dB). After 15 minutes without a level warning of any kind (clipping
+    or hot), it raises the gain a step, back towards 20 dB, then waits 15 minutes again: light clipping at one gain is
+    heavy clipping at the next, so any warning at all keeps it where it is.
+
+    The gain it stepped down from is its ceiling, which it goes back up to only once a back-off has gone by since the
+    step and since the last level warning below it: 15 minutes at first, doubling, to 4 hours at the most, each time
+    the gain goes back up to the ceiling (or above) and clips that badly again soon after (within 4 hours of the
+    ceiling lifting); a step down from lower still moves the ceiling down and keeps the back-off, and one long after
+    the last starts it at 15 minutes again. A radio heard less often than every 15 minutes found the gain back where
+    it had failed every time, and lost every transmission; now its light clipping below the ceiling holds the gain
+    there, and a radio that leaves no warning below it costs one transmission each back-off. The ceiling is
+    remembered with the gain.
+
+    Every change waits for the air to be quiet, since dsd-neo reopens the dongle to change its gain and loses whatever
+    was on the air (on 30 October a step taken as a position started lost the position), and counts once dsd-neo has
+    taken it: step() gives the gain to ask for (and keeps `reason` why), the caller sends rtl_set_gain and says which
+    request that was (sent()), and dsd-neo's answer (answered()) makes it the gain. dsd-neo answers each request at
+    once, "ok" when its decoder's command queue admitted it, which is as much as it says: a refusal on the decoder
+    thread after that is only a notice for its own screen. One that couldn't be sent is decided again at the next
+    quiet moment; one whose answer the API closed before giving goes again, as it was, once the API is open again
+    (reconnected()). Until then `gain`, which the status, the hello and the remembered gain give, is the gain dsd-neo
+    has. With a fixed gain (`fixed`, dB) it changes nothing.
+
+    Its times are all the monotonic clock's (`tick`), so the receiver's clock being set changes none of its waits. The
+    one time it keeps across a restart, when the ceiling lifts, it gives on the receiver's clock (memory(), with that
+    clock's `now`), and takes back from it as it starts (`ceiling`, with `now` then)."""
+
+    def __init__(self, fixed: float | None = None, start: float | None = None, tick: float | None = None,
+                 ceiling: dict | None = None, now: float | None = None):
+        self.auto = fixed is None
+        if self.auto:
+            value = START_GAIN if start is None else max(AUTO_FLOOR, min(START_GAIN, start))
+        else:
+            value = fixed
+        self.gain = max(receiver.DMR_LEAST_GAIN, min(MOST_GAIN, int(value + 0.5)))
+        tick = time.monotonic() if tick is None else tick
+        self.changed = tick  # when the gain last changed (or the guard started)
+        self.warned = None  # when dsd-neo last warned of the level (clipping or hot)
+        self.on_air = None  # when something was last on the air
+        self.burst = None  # the transmission going on: {"peak": highest clipping, "decoded": anything decoded}
+        self.heavy = collections.deque()  # when transmissions that clipped heavily but decoded ended
+        self.lower = False  # a step down, waiting for the air to be quiet
+        self.asking = None  # the change asked of dsd-neo and not yet taken: {"gain", "reason", "request": its id}
+        self.reason = None
+        self.ceiling = None  # the gain it last stepped down from...
+        self.until = None  # ...which it goes back up to no sooner than this
+        self.backoff = RECOVER_SECONDS  # how long the ceiling holds, after the step and after each warning below it
+        if self.auto and ceiling:
+            # (as memory() gave it before a restart, on the receiver's clock; a clock that was wrong when it was
+            # written, or is now, can't make it hold for longer than its back-off from now)
+            now = time.time() if now is None else now
+            self.backoff = max(RECOVER_SECONDS, min(CEILING_SECONDS, ceiling["backoff"]))
+            self.ceiling = max(receiver.DMR_LEAST_GAIN, min(MOST_GAIN, int(ceiling["ceiling"] + 0.5)))
+            self.until = tick + min(ceiling["until"] - now, self.backoff)
+
+    def memory(self, now: float, tick: float) -> dict:
+        """The ceiling, to remember with the gain: {"ceiling": dB, "until": when on the receiver's clock (`now`, which
+        is `tick` on the monotonic one), "backoff": seconds}, or {}."""
+        if self.ceiling is None:
+            return {}
+        return {"ceiling": self.ceiling, "until": round(now + self.until - tick), "backoff": int(self.backoff)}
+
+    def heard(self, tick: float, decoded: bool = False):
+        """Something on the air: a burst, a call, a packet (`decoded` when it decoded)."""
+        if self.burst is not None and tick - self.on_air >= QUIET_SECONDS:
+            self.judge()  # (the transmission before ended, though step() wasn't asked in between)
+        if self.burst is None:
+            self.burst = {"peak": 0.0, "decoded": False}
+        self.burst["decoded"] = self.burst["decoded"] or decoded
+        self.on_air = tick if self.on_air is None else max(self.on_air, tick)
+
+    def warn(self, tick: float):
+        """A level warning (clipping or hot): the gain stays where it is for 15 minutes, and under the ceiling for the
+        back-off."""
+        self.warned = tick
+        if self.ceiling is not None and self.gain < self.ceiling:
+            self.until = max(self.until, tick + self.backoff)
+
+    def clipped(self, percent: float, tick: float):
+        self.warn(tick)
+        self.heard(tick)
+        self.burst["peak"] = max(self.burst["peak"], percent)
+
+    def hot(self, tick: float):
+        """dsd-neo said the level is within 1 dB of clipping: something strong on the air, and no time to raise it."""
+        self.warn(tick)
+        self.heard(tick)
+
+    def judge(self):
+        """The transmission that ended (when something was last on the air): whether its clipping lowers the gain."""
+        burst, self.burst, ended = self.burst, None, self.on_air
+        if burst["peak"] < HEAVY_CLIP_PERCENT:
+            return
+        if not burst["decoded"]:
+            self.lower = True
+            self.reason = f"clipping at {self.gain} dB ({burst['peak']:g}%) and nothing decoded"
+            return
+        self.heavy.append(ended)
+        while self.heavy and ended - self.heavy[0] > HEAVY_SECONDS:
+            self.heavy.popleft()
+        if len(self.heavy) >= HEAVY_TRANSMISSIONS:
+            self.lower = True
+            self.reason = f"clipping at {self.gain} dB in {len(self.heavy)} transmissions in {HEAVY_SECONDS // 60} " \
+                          f"minutes (the last {burst['peak']:g}%)"
+
+    def quiet(self, tick: float, busy: bool = False) -> bool:
+        return not busy and (self.on_air is None or tick - self.on_air >= QUIET_SECONDS)
+
+    def step(self, tick: float, busy: bool = False):
+        """The gain to ask dsd-neo for, if a change is due and the air is quiet (nothing heard for 1.5 seconds, and no
+        call going on, which `busy` says), or None. Judges the transmission that just ended first. Nothing new while a
+        change asked for waits for dsd-neo's answer; one to ask again (reconnected()) comes back as it was."""
+        if not self.quiet(tick, busy):
+            return None
+        if self.burst is not None:
+            self.judge()
+        if not self.auto:
+            self.lower = False
+            return None
+        if self.asking is not None:
+            return self.asking["gain"] if self.asking["request"] is None else None
+        calm = self.changed if self.warned is None else max(self.changed, self.warned)  # (since the change or warning)
+        if self.lower:
+            if self.gain <= AUTO_FLOOR:
+                self.lower = False
+                self.heavy.clear()
+                return None
+            gain, reason = max(AUTO_FLOOR, self.gain - GAIN_STEP), self.reason
+        elif self.gain < START_GAIN and tick - calm >= RECOVER_SECONDS:
+            gain, reason = min(START_GAIN, self.gain + GAIN_STEP), f"no clipping for {RECOVER_SECONDS // 60} minutes"
+            if self.ceiling is not None and self.gain < self.ceiling <= gain:
+                if tick < self.until:
+                    return None
+                reason = f"no clipping for {int(self.backoff) // 60} minutes ({self.ceiling} dB clipped before)"
+        else:
+            return None
+        self.asking = {"gain": gain, "reason": reason, "request": None}
+        return gain
+
+    def sent(self, request):
+        """The request (its id) that asked dsd-neo for the gain step() gave, or None if it couldn't be sent: then the
+        next quiet moment decides again."""
+        if self.asking is not None:
+            if request is None:
+                self.asking = None
+            else:
+                self.asking["request"] = request
+
+    def reconnected(self):
+        """dsd-neo's API is open again: a change it never answered is asked again, as it was, once the air is quiet
+        (dsd-neo may or may not have had it, and asking twice costs only a second reopen)."""
+        if self.asking is not None:
+            self.asking["request"] = None
+
+    def answered(self, request, ok: bool, tick: float):
+        """dsd-neo's answer to request `request` (its id): True when it took the gain asked for, which is the gain now,
+        False when it refused it (the change waits 15 minutes, or for the next clipping that hurts), or None when the
+        request wasn't the guard's."""
+        if self.asking is None or request is None or self.asking["request"] != request:
+            return None
+        asking, self.asking = self.asking, None
+        down = asking["gain"] < self.gain
+        self.changed = tick
+        self.heavy.clear()
+        if down:
+            self.lower = False
+        if not ok:
+            return False
+        if down:
+            if self.ceiling is None or tick - self.until > CEILING_SECONDS:
+                self.backoff = RECOVER_SECONDS  # (the first, or long after the last: a radio passing, for all it knows)
+            elif self.gain >= self.ceiling:
+                self.backoff = min(CEILING_SECONDS, self.backoff * 2)  # (back up where it clipped, and clipping again)
+            self.ceiling, self.until = self.gain, tick + self.backoff
+        self.gain, self.reason = asking["gain"], asking["reason"]
+        return True
+
+
+#
+# MARK: - Voice
+#
+# dsd-neo decodes a call's voice (AMBE+2) to 8 kHz 16-bit PCM and, with -o udp, sends it in datagrams of 20 ms (640
+# bytes: two channels interleaved, little-endian), three at a time every 60 ms while anyone talks, and nothing
+# otherwise. Its DMR mix (playSynthesizedVoiceSS3 in dsd_audio2.c) puts slot 1 on the left and slot 2 on the right when
+# both carry voice, and a lone slot on both, so a call's voice is always its slot's channel; when two calls are going
+# on and the channels are the same, only one of them is speaking, and the dump's last voice burst says which.
+#
+# Voice arrives a little before dsd-neo's API shows the call (0.11 s on the 23 October call replayed on atc-pi2: the
+# API's call lines come four times a second), so voice with no call going on waits a second for one to start; and the
+# last of it comes before the call's event row (0.15 s), so live voice ends with the call, but a call's recording
+# waits half a second after it ends, for any that comes late.
+#
+# Port 4411 sends it as IMA ADPCM (Python 3.13 has no audioop, so the encoder is here): 4 bits a sample, in blocks of
+# 20 ms, five blocks a line. Docs/DMR.md, "As built (receiver 1.10.0)", is the protocol.
+#
+IMA_STEPS = (7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88,
+             97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+             724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660,
+             4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
+             18500, 20350, 22385, 24623, 27086, 29794, 32767)
+IMA_INDEX = (-1, -1, -1, -1, 2, 4, 6, 8)
+
+
+class AdpcmEncoder:
+    """IMA ADPCM (the IMA's algorithm of 1992, as WAV files' format 0x11 has it), one block at a time: a header of four
+    (the predictor before the block's first sample, 16 bits signed little-endian; the step index, 0 to 88; a zero byte)
+    and then the samples, four bits each, two to a byte, the earlier in the low four bits. The default block is 160
+    samples, 20 ms at 8 kHz, 84 bytes, which is what DMR sends. A longer block (spectrum's 20 ms at 16 or 48 kHz) is
+    the same algorithm. The state runs on from block to block, and each header holds it, so a decoder can start at any
+    block. reset() is a new block after a gap, from a zero predictor."""
+
+    def __init__(self, samples: int = BLOCK_SAMPLES):
+        self.predictor = 0
+        self.index = 0
+
+    def reset(self):
+        self.predictor = 0
+        self.index = 0
+
+    def block(self, samples) -> bytes:
+        """`samples` (an even count of them, the block length, 16-bit) as a block. 160 samples is 84 bytes, the same
+        bytes as before the length was an argument."""
+        predictor, index = self.predictor, self.index
+        out = bytearray(4 + len(samples) // 2)
+        out[0:2] = (predictor & 0xFFFF).to_bytes(2, "little")
+        out[2] = index
+        steps, adjust = IMA_STEPS, IMA_INDEX
+        position, low = 4, -1
+        for sample in samples:
+            step = steps[index]
+            diff = sample - predictor
+            if diff < 0:
+                nibble, diff = 8, -diff
+            else:
+                nibble = 0
+            delta = step >> 3
+            if diff >= step:
+                nibble |= 4
+                diff -= step
+                delta += step
+            step >>= 1
+            if diff >= step:
+                nibble |= 2
+                diff -= step
+                delta += step
+            step >>= 1
+            if diff >= step:
+                nibble |= 1
+                delta += step
+            if nibble & 8:
+                predictor = max(-32768, predictor - delta)
+            else:
+                predictor = min(32767, predictor + delta)
+            index = min(88, max(0, index + adjust[nibble & 7]))
+            if low < 0:
+                low = nibble
+            else:
+                out[position] = low | nibble << 4
+                position += 1
+                low = -1
+        self.predictor, self.index = predictor, index
+        return bytes(out)
+
+
+def channels(datagram: bytes):
+    """dsd-neo's datagram of decoded voice as its two channels, (left, right), each an array of 16-bit samples."""
+    samples = array.array("h", datagram[:len(datagram) // 4 * 4])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples[0::2], samples[1::2]
+
+
+def text_of(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+class Recording:
+    """A call's voice: its slot and who it's from and to (for the app, which may ask for it without the call's line),
+    its blocks of IMA ADPCM, and the samples that aren't a block yet. `data` is the blocks once it's done, when what
+    made them (the encoder, the blocks still growing, the samples) is let go: an hour may keep thousands of calls,
+    most of them a moment's voice, so each keeps as little besides its blocks as it can (`__slots__`), and what it
+    does keep counts against KEEP_BYTES too (`size`)."""
+
+    __slots__ = ("call", "slot", "source", "target", "group", "start", "began", "ended", "encoder", "blocks", "samples",
+                 "sent", "seq", "live_over", "waiting", "data")
+
+    def __init__(self, line: dict, tick: float):
+        self.call = line["call"]
+        self.slot = line["slot"]
+        self.source, self.target, self.group = line.get("source"), line.get("target"), line.get("group")
+        self.start = line.get("start")
+        self.began = tick
+        self.ended = None
+        self.encoder = AdpcmEncoder()
+        self.blocks = bytearray()
+        self.samples = []
+        self.sent = 0  # blocks sent live
+        self.seq = 0  # the next live line's
+        self.live_over = False  # its last live line and audio-end sent
+        self.waiting = []  # clients that asked for it before it was done
+        self.data = None
+
+    @property
+    def count(self) -> int:
+        return len(self.blocks if self.data is None else self.data) // BLOCK_BYTES
+
+    @property
+    def duration(self) -> float:
+        return round(self.count * BLOCK_SECONDS, 2)
+
+    @property
+    def size(self) -> int:
+        """What it holds in memory once it's done, as KEEP_BYTES counts it."""
+        return len(self.data) + RECORDING_BYTES
+
+    def has_voice(self) -> bool:
+        return self.count > 0 or bool(self.samples)
+
+    def add(self, samples):
+        if self.count * BLOCK_SECONDS >= LONGEST_CALL_SECONDS:
+            return
+        self.samples.extend(samples)
+        while len(self.samples) >= BLOCK_SAMPLES:
+            self.blocks += self.encoder.block(self.samples[:BLOCK_SAMPLES])
+            del self.samples[:BLOCK_SAMPLES]
+
+    def finish(self):
+        """The last samples as a block (silence after them), and the blocks kept as they are from now on, without
+        what made them."""
+        if self.samples:
+            self.blocks += self.encoder.block(self.samples + [0] * (BLOCK_SAMPLES - len(self.samples)))
+        self.data = bytes(self.blocks)
+        self.encoder = self.blocks = self.samples = None
+
+    def update(self, line: dict):
+        """What a call's end or update says that its start didn't (a source decoded late, group or private)."""
+        for key in ("source", "target", "group"):
+            if line.get(key) is not None:
+                setattr(self, key, line[key])
+        self.start = line.get("start") or self.start
+
+    def live_lines(self, final: bool = False) -> list:
+        """The audio lines its blocks make that haven't been sent live (a last short one when it's `final`), each
+        LINE_BLOCKS blocks: line n holds blocks 5n to 5n + 4, as it does in the recording (whose last line may hold
+        more, if voice came after the call ended)."""
+        blocks = self.blocks if self.data is None else self.data
+        lines = []
+        while self.count - self.sent >= LINE_BLOCKS or (final and self.count > self.sent):
+            n = min(LINE_BLOCKS, self.count - self.sent)
+            lines.append({"type": "audio", "call": self.call, "slot": self.slot, "seq": self.seq,
+                          "data": text_of(blocks[self.sent * BLOCK_BYTES:(self.sent + n) * BLOCK_BYTES])})
+            self.sent += n
+            self.seq += 1
+        return lines
+
+    def end_line(self) -> dict:
+        return {"type": "recording-end", "call": self.call, "slot": self.slot, "source": self.source,
+                "target": self.target, "group": self.group, "start": self.start, "duration": self.duration}
+
+    def recording_lines(self):
+        """The lines that answer {"op": "get"}: its blocks, LINE_BLOCKS a line, then the end, each as bytes to send (a
+        generator, so a long call isn't made into lines all at once)."""
+        data, step = self.data, LINE_BLOCKS * BLOCK_BYTES
+        for seq, offset in enumerate(range(0, len(data), step)):
+            yield encode_line({"type": "recording", "call": self.call, "seq": seq,
+                               "data": text_of(data[offset:offset + step])})
+        yield encode_line(self.end_line())
+
+
+def encode_line(message: dict) -> bytes:
+    return (json.dumps(message, separators=(",", ":"), allow_nan=False) + "\n").encode("ascii")
+
+
+class Voice:
+    """The calls' voice: dsd-neo's audio in (audio()), each call's start and end from CallTracker (call()), and the
+    voice port's clients' requests (request()); out, each call's voice live to the clients that want it (`server`'s
+    live(), ending as the call does), and the calls of the last hour kept in memory, KEEP_BYTES at most, for those that
+    ask for one. tick() does what waits on time: a call's recording is done TAIL_SECONDS after it ended. Its times are
+    all the monotonic clock's (`tick`), so the receiver's clock being set neither drops the hour kept nor holds a
+    recording or the voice before a call. `on` is DMR_VOICE."""
+
+    def __init__(self, server=None, on: bool = True, version: str = ""):
+        self.server = server
+        self.on = on
+        self.version = version
+        self.active = {}  # slot: Recording, while its call goes on
+        self.closing = []  # Recordings whose calls have ended, waiting a moment for the last of their voice
+        self.kept = collections.OrderedDict()  # call: Recording, done, oldest first
+        self.kept_bytes = 0  # their size, blocks and RECORDING_BYTES each
+        # [time, left, right, slots that took it, the slot the dump said it was if its channels are the same]: voice
+        # before its call showed, or after its call ended; PENDING_DATAGRAMS at most, the oldest let go first
+        self.pending = collections.deque(maxlen=PENDING_DATAGRAMS)
+        self.bursts = {1: None, 2: None}  # when the dump last showed each slot carrying voice
+
+    def hello(self) -> str:
+        return json.dumps({"type": "hello", "received": receiver_time(time.time()), "feed": "dmrvoice",
+                           "version": self.version, "codec": "ima-adpcm", "rate": AUDIO_RATE,
+                           "blockSamples": BLOCK_SAMPLES, "lineBlocks": LINE_BLOCKS, "voice": self.on},
+                          separators=(",", ":"))
+
+    def switch(self, on: bool):
+        """Voice on or off after the voice port has opened: DMR_VOICE read again once the dongle has come (setup may
+        have changed it while the service waited), or dsd-neo's UDP port not to be had. The clients that connected in
+        the meantime were told the other in their hello, and in the answer to any request for live voice, and the app
+        went on believing it until it connected again: with voice switched on, it offered none; switched off, it
+        listened for voice that never came. So each is sent the hello again, which the app takes as it takes a new
+        connection's (asking again for live voice if someone's listening, and for any recording it was waiting for),
+        and with voice off, none of them is listening live any more."""
+        if on == self.on:
+            return
+        self.on = on
+        if self.server:
+            if not on:
+                for client in self.server.clients_now():
+                    client.live = False
+            self.server.greet()
+
+    def _find(self, call: str):
+        for recording in list(self.active.values()) + self.closing:
+            if recording.call == call:
+                return recording
+        return self.kept.get(call)
+
+    def _live(self, recording: Recording, final: bool = False):
+        if self.server:
+            for line in recording.live_lines(final):
+                self.server.live(line)
+
+    def call(self, line: dict, tick: float) -> bool:
+        """A call line (start, end or update): whether the call's voice is kept, for its end and update lines'
+        "audio". An encrypted call has none (dsd-neo plays nothing of it, and the other slot's call may be on its
+        channel)."""
+        if not self.on or line.get("type") != "call" or line.get("slot") not in (1, 2):
+            return False
+        if line.get("state") == "start":
+            if line.get("encrypted"):
+                return False
+            previous = self.active.pop(line["slot"], None)
+            if previous:
+                self._close(previous, tick)
+            recording = Recording(line, tick)
+            self.active[recording.slot] = recording
+            self._claim(recording, tick)
+            self._live(recording)
+            return recording.has_voice()
+        recording = self._find(line.get("call"))
+        if recording is None:
+            return False
+        if line.get("encrypted"):
+            self._discard(recording)
+            return False
+        recording.update(line)
+        if line.get("state") == "end" and self.active.get(recording.slot) is recording:
+            del self.active[recording.slot]
+            self._close(recording, tick)
+        return recording.has_voice()
+
+    def _close(self, recording: Recording, tick: float):
+        recording.ended = tick
+        self.closing.append(recording)
+        self._end_live(recording)
+
+    def _end_live(self, recording: Recording, flush: bool = True):
+        """The last of a call's voice live, as its call ends (all of it has come by then), and audio-end (only that,
+        without `flush`, for a call whose voice is dropped). A slow client may miss some of the audio lines, but never
+        audio-end: the app ends the call's live voice on it, and until then won't play the next call's."""
+        if recording.live_over:
+            return
+        recording.live_over = True
+        if flush:
+            self._live(recording, final=True)
+        if recording.sent and self.server:
+            self.server.live({"type": "audio-end", "call": recording.call, "slot": recording.slot,
+                              "duration": round(recording.sent * BLOCK_SECONDS, 2)})
+
+    def _claim(self, recording: Recording, tick: float):
+        """The voice that came in the second before a call showed that's its slot's (_takes())."""
+        for frame in self.pending:
+            if tick - frame[0] <= HEAD_SECONDS and self._takes(frame, recording.slot):
+                recording.add(frame[1] if recording.slot == 1 else frame[2])
+                frame[3].add(recording.slot)
+
+    @staticmethod
+    def _takes(frame: list, slot: int) -> bool:
+        """Whether a call on `slot` takes a datagram that waited: its own channel, when the two channels carried
+        different voices (both slots speaking) and no call on its slot has taken it; all of it, when both carried the
+        same, one slot's voice, if no call has taken it and the dump didn't show the other slot speaking as it came."""
+        _, left, right, taken, lone = frame
+        if left != right:
+            return slot not in taken
+        return not taken and lone in (None, slot)
+
+    def voice_burst(self, slot: int, tick: float):
+        self.bursts[slot] = tick
+
+    def _lone(self) -> int | None:
+        """Whose voice a datagram with the same on both channels is, as the dump says: the slot it last showed
+        carrying voice; or None when it has shown neither, as in a radio's direct mode, whose sync lines name no
+        slot."""
+        one, two = self.bursts[1], self.bursts[2]
+        if one is None and two is None:
+            return None
+        return 1 if (two is None or (one is not None and one >= two)) else 2
+
+    def _speaking(self) -> int:
+        """Of two calls going on, the slot speaking when only one is: the one the dump last showed carrying voice, or
+        the call that started last."""
+        return self._lone() or max(self.active.values(), key=lambda r: r.began).slot
+
+    def _wait(self, tick: float, left, right, taken: set):
+        """A datagram kept a moment, for a call that hasn't shown yet (or one that's just ended)."""
+        self.pending.append([tick, left, right, taken, self._lone() if left == right else None])
+        self._prune(tick)
+
+    def audio(self, datagram: bytes, tick: float):
+        """One of dsd-neo's datagrams of decoded voice. One whose channels are the same carried one slot's voice,
+        and with one call going on, it's that call's unless the dump last showed the other slot carrying voice
+        (_lone()): then it waits for the other slot's call. dsd-neo puts a lone slot's voice on both channels, so the
+        other slot's first syllables, before its call shows, came this way, and so does all of its voice while the
+        call going on is silent, as it is in the second its end waits for dsd-neo to take it back up (Docs/DMR.md,
+        6.2). They used to go into that call's voice, or be dropped with it when it was found to be encrypted."""
+        if not self.on:
+            return
+        left, right = channels(datagram)
+        if not left:
+            return
+        if not self.active:
+            self._wait(tick, left, right, set())
+            return
+        if len(self.active) == 1:
+            (recording,) = self.active.values()
+            if left != right:
+                recording.add(left if recording.slot == 1 else right)
+                # (the other slot is speaking too, in a call the API hasn't shown yet)
+                self._wait(tick, left, right, {recording.slot})
+            elif self._lone() in (None, recording.slot):
+                recording.add(left)
+            else:
+                self._wait(tick, left, right, set())
+        elif left != right:
+            self.active[1].add(left)
+            self.active[2].add(right)
+        else:
+            self.active[self._speaking()].add(left)
+        for recording in list(self.active.values()):
+            self._live(recording)
+
+    def _prune(self, tick: float):
+        while self.pending and tick - self.pending[0][0] > max(HEAD_SECONDS, TAIL_SECONDS):
+            self.pending.popleft()
+
+    def tick(self, tick: float):
+        """A call's recording done TAIL_SECONDS after the call ended, with any of its voice that came after (that no
+        call since has taken, and that's its slot's: _takes()); and what's kept trimmed to the last hour and
+        KEEP_BYTES."""
+        for recording in [r for r in self.closing if tick - r.ended >= TAIL_SECONDS]:
+            self.closing.remove(recording)
+            for frame in self.pending:
+                if recording.ended <= frame[0] <= recording.ended + TAIL_SECONDS and \
+                        self._takes(frame, recording.slot):
+                    recording.add(frame[1] if recording.slot == 1 else frame[2])
+                    frame[3].add(recording.slot)
+            self._finish(recording)
+        self._prune(tick)
+        while self.kept:
+            oldest = next(iter(self.kept.values()))
+            if tick - oldest.ended <= KEEP_SECONDS and self.kept_bytes <= KEEP_BYTES:
+                break
+            del self.kept[oldest.call]
+            self.kept_bytes -= oldest.size
+
+    def _finish(self, recording: Recording):
+        recording.finish()
+        if recording.count:
+            self.kept[recording.call] = recording
+            self.kept_bytes += recording.size
+        for client in recording.waiting:
+            self._answer(client, recording)
+        recording.waiting = ()
+
+    def _discard(self, recording: Recording):
+        self._end_live(recording, flush=False)
+        if self.active.get(recording.slot) is recording:
+            del self.active[recording.slot]
+        if recording in self.closing:
+            self.closing.remove(recording)
+        if self.kept.pop(recording.call, None) is recording:
+            self.kept_bytes -= recording.size
+        for client in recording.waiting:
+            client.send({"type": "recording-missing", "call": recording.call})
+        recording.waiting = []
+
+    def _answer(self, client, recording: Recording):
+        if recording.count:
+            client.send_recording(recording.recording_lines())
+        else:
+            client.send({"type": "recording-missing", "call": recording.call})
+
+    def request(self, client, message: dict):
+        """A voice client's request: {"op": "live", "on": true or false}, answered {"type": "live", "on": ...}; or
+        {"op": "get", "call": "..."}, answered with the call's voice (recording lines, then recording-end), once the
+        call is over if it isn't yet, or recording-missing if it isn't kept."""
+        op = message.get("op")
+        if op == "live":
+            client.live = bool(message.get("on")) and self.on
+            client.send({"type": "live", "on": client.live})
+        elif op == "get" and isinstance(message.get("call"), str):
+            recording = self._find(message["call"])
+            if recording is None:
+                client.send({"type": "recording-missing", "call": message["call"]})
+            elif recording.data is None:
+                if client not in recording.waiting:
+                    recording.waiting.append(client)
+            else:
+                self._answer(client, recording)
+        else:
+            client.send({"type": "error", "message": "requests are {\"op\": \"live\", \"on\": true} and "
+                                                     "{\"op\": \"get\", \"call\": \"...\"}"})
+
+    def status(self) -> dict:
+        """The status file's "voice", what airbear status says of it (receiver.dmr_voice_detail): its clients, those
+        listening live, and the calls kept and their seconds of speech."""
+        # (not one let go whose last requests the main loop has still to take: it keeps its place until then)
+        clients = [c for c in self.server.clients_now() if not c.closed] if self.server else []
+        return {"clients": len(clients), "live": sum(1 for c in clients if c.live), "calls": len(self.kept),
+                "seconds": round(sum(r.duration for r in self.kept.values()), 1)}
+
+
+#
+# MARK: - The feed
+#
+class Feed:
+    """The way through: the dump's packets and dsd-neo's API lines in, the feed's lines out to the clients (each with
+    "received", the receiver's clock), and the counts and readings for the status file and the status lines. Each call
+    line goes by `voice` too, which says whether the call's voice is kept: its end and update lines say "audio": true
+    when it is. What comes in comes with the receiver's clock, `now`, for the times the lines and the status file give,
+    and the monotonic clock, `tick`, for how long ago anything was (the watchdog's above all)."""
+
+    def __init__(self, server, frequency: int, guard: ClipGuard, ppm: int = 0, auto_ppm: bool = False,
+                 version: str = "", journal=log, voice: Voice | None = None):
+        self.server = server
+        self.voice = voice
+        self.frequency = frequency
+        self.guard = guard
+        self.ppm = ppm
+        self.auto_ppm = auto_ppm
+        self.version = version
+        self.started = time.time()
+        self.journal = journal
+        self.calls = CallTracker(rf=self.rf)
+        self.sent = collections.deque()  # (tick, type, whether it's a call's start), for the last hour
+        self.total = 0
+        self.last = None  # when the last line went (the receiver's clock)
+        self.radios = {}  # id: {"last" (the receiver's clock), "calls", "positions"}
+        self.heard_radios = {}  # id: the tick it was last heard, for how long the status file lists it
+        self.snr = self.cfo = self.reading = None  # dsd-neo's latest reading of the signal, and its tick
+        self.metrics = None  # the tick dsd-neo last sent its readings
+        self.inactive = None  # the tick since which its dongle stream has been inactive
+        self.carriers = collections.deque(maxlen=10)  # the carrier offsets of the last ten transmissions
+        self.texts = collections.deque(maxlen=64)  # (source, whole tick) of the texts sent, decoded here or by dsd-neo
+        self.rows = {}  # an event row's key: the gps and text sent from it
+        self.clipped_at = self.clip_percent = None  # dsd-neo's last clipping warning, for the status: when, how much
+
+    def gain_text(self):
+        """DMR_GAIN as the lines give it: "auto", or the number of dB."""
+        return "auto" if self.guard.auto else self.guard.gain
+
+    def hello(self) -> str:
+        return json.dumps({"type": "hello", "received": receiver_time(time.time()), "feed": "dmr",
+                           "version": self.version, "frequency": self.frequency, "gain": self.gain_text(),
+                           "gainNow": self.guard.gain, "ppm": self.ppm}, separators=(",", ":"))
+
+    def rf(self, tick: float):
+        """dsd-neo's latest SNR and carrier offset, {"snr", "cfo"}, if it read them just now, or None."""
+        if self.reading is None or tick - self.reading > RF_SECONDS:
+            return None
+        return {"snr": None if self.snr is None else round(self.snr, 1),
+                "cfo": None if self.cfo is None else int(round(self.cfo))}
+
+    def send(self, line: dict, now: float, tick: float):
+        line = {"type": line["type"], "received": receiver_time(now), **{k: v for k, v in line.items() if k != "type"}}
+        self.server.send(json.dumps(line, separators=(",", ":"), allow_nan=False))
+        if line["type"] == "status":
+            return
+        self.sent.append((tick, line["type"], line.get("state") == "start"))
+        self.total += 1
+        self.last = now
+        source = line.get("source")
+        if isinstance(source, int) and line["type"] in ("position", "call", "text", "data"):
+            radio = self.radios.setdefault(str(source), {"last": int(now), "calls": 0, "positions": 0})
+            radio["last"] = int(now)
+            self.heard_radios[str(source)] = tick
+            radio["calls"] += line["type"] == "call" and line.get("state") == "start"
+            radio["positions"] += line["type"] == "position"
+        cfo = (line.get("rf") or {}).get("cfo")
+        if cfo is not None and (line["type"] == "position" or line.get("state") == "end"):
+            self.carriers.append(cfo)
+
+    def _texted(self, source, tick: float) -> bool:
+        """Whether a text from `source` went within a second or so: the same message, decoded here from the packet and
+        by dsd-neo (its event row's "text"), which come on two streams in either order. If not, this one is noted as
+        going. (Only one way, before: a row's text after the packet's was held back, but the packet's after the row's
+        went too, and the app showed the message twice.)"""
+        if any(sent == source and abs(second - int(tick)) <= 1 for sent, second in self.texts):
+            return True
+        self.texts.append((source, int(tick)))
+        return False
+
+    def packet(self, packet: Packet, now: float, tick: float):
+        line = packet_line(packet, now)
+        self.guard.heard(tick, decoded=line.get("crc", "ok") == "ok")
+        if line["type"] == "text" and self._texted(line["source"], tick):
+            self.journal(f"text {line['text']!r} from {line['source']} (dsd-neo's, sent already)")
+            return
+        rf = self.rf(tick)
+        if rf:
+            line["rf"] = rf
+        self.send(line, now, tick)
+        what = {"position": lambda: f"position {line['latitude']:.5f}, {line['longitude']:.5f} (checksum "
+                                    f"{line['checksum']})",
+                "text": lambda: f"text {line['text']!r}",
+                "data": lambda: f"data, SAP {line['sap']}, {len(line['payload']) // 2} bytes, CRC {line['crc']}"}
+        self.journal(f"{what[line['type']]()} from {line['source']} to {line['target']} (slot {line['slot']})")
+
+    def api(self, message: dict, now: float, tick: float):
+        kind = message.get("type")
+        if kind == "metrics":
+            self.metrics = tick
+            if message.get("stream_active") is not False:
+                self.inactive = None
+            elif self.inactive is None:
+                self.inactive = tick
+            snr = message.get("snr_db")
+            cfo = message.get("cfo_hz") if message.get("carrier_lock") else None
+            snr, cfo = (snr if finite(snr) else None), (cfo if finite(cfo) else None)
+            if snr is not None or cfo is not None:
+                self.snr, self.cfo = snr, cfo
+                self.reading = tick
+            return
+        lines = self.calls.feed(message, now, tick)
+        if kind == "call" and any(isinstance(slot, dict) and slot.get("state") == CALL_ACTIVE and
+                                  slot.get("kind") != KIND_DATA for slot in message.get("slots") or []):
+            self.guard.heard(tick, decoded=True)
+        self._calls(lines, now, tick)
+        if kind == "event" and isinstance(message.get("row"), dict):
+            self._row_extras(message["row"], now, tick)
+
+    def tick(self, now: float, tick: float):
+        """The ends of the calls that have waited long enough for dsd-neo to take them back up (CallTracker)."""
+        self._calls(self.calls.tick(now, tick), now, tick)
+
+    def _calls(self, lines: list, now: float, tick: float):
+        for line in lines:
+            if self.voice and self.voice.call(line, tick) and line["state"] in ("end", "update"):
+                line["audio"] = True
+            self.send(line, now, tick)
+            if line["state"] == "end":
+                self.journal(f"call from {line['source']} to {'TG' if line['group'] else 'ID'} {line['target']}, "
+                             f"{line['duration']:.1f} s (slot {line['slot']})")
+
+    def _row_extras(self, row: dict, now: float, tick: float):
+        """The position and text dsd-neo decoded itself, in an event row's "gps" and "text" (a text decoded here too,
+        same source and second, isn't sent twice, whichever came first). Not from a row whose CRC dsd-neo says failed
+        ("crc_invalid", for anything in the transmission) or that only its Motorola RAS heuristic let through
+        ("crc_ras", which needs -F): nothing vouches for what it says, and dsd-neo keeps such a position out of its own
+        location file (dsd_gps.c, gps_lrrp_row_allowed). A position or text from a packet decoded here is sent only
+        when its CRC-32 is right, as well."""
+        if row.get("crc_invalid") or row.get("crc_ras"):
+            return
+        sent = self.rows.setdefault(row_key(row), {})
+        if len(self.rows) > 256:
+            self.rows.pop(next(iter(self.rows)))
+        base = {"source": row.get("source_id") or None, "target": row.get("target_id"), "group": row_group(row),
+                "slot": row["slot"] + 1 if isinstance(row.get("slot"), int) else None, "colorCode": row_color_code(row)}
+        gps = row.get("gps")
+        if isinstance(gps, str) and gps and sent.get("gps") != gps:
+            sent["gps"] = gps
+            position = dsd_gps_text(gps)
+            if position:
+                line = {"type": "position", **base, **position, "via": "dsd-neo", "text": gps}
+                if self.rf(tick):
+                    line["rf"] = self.rf(tick)
+                self.send(line, now, tick)
+                self.journal(f"position {position['latitude']:.5f}, {position['longitude']:.5f} from {base['source']} "
+                             f"(dsd-neo: {gps})")
+        text = row.get("text")
+        if isinstance(text, str) and text and sent.get("text") != text:
+            sent["text"] = text
+            if not self._texted(base["source"], tick):
+                self.send({"type": "text", **base, "text": text, "via": "dsd-neo"}, now, tick)
+                self.journal(f"text {text!r} from {base['source']} (dsd-neo)")
+
+    def clipped(self, percent: float, now: float, tick: float):
+        """dsd-neo's clipping warning: for the clip guard, and the status's "clipping"."""
+        self.clipped_at, self.clip_percent = now, percent
+        self.guard.clipped(percent, tick)
+
+    def adjust(self, tick: float):
+        """The gain to ask dsd-neo for, when the clip guard wants a change, or None: only while the air is quiet, never
+        during a call. The caller asks and tells the guard which request it was (ClipGuard.sent); the gain changes
+        when dsd-neo's answer comes (answered())."""
+        return self.guard.step(tick, busy=bool(self.calls.active))
+
+    def answered(self, answer: dict, now: float, tick: float) -> bool:
+        """dsd-neo's answer to a command: True when it took the gain the clip guard asked for, the gain from now on
+        (said in the journal and on a status line, and the caller remembers it)."""
+        asking, before = self.guard.asking, self.guard.gain
+        took = self.guard.answered(answer.get("id"), answer.get("ok") is True, tick)
+        if took:
+            held = ""
+            if self.guard.gain < before:
+                held = f", back to {before} dB only after {int(self.guard.backoff) // 60} minutes without clipping"
+            self.journal(f"{self.guard.reason}; gain now {self.guard.gain} dB{held}")
+            self.send_status(now, tick)
+        elif took is False:
+            error = answer.get("error")
+            why = error.get("message") if isinstance(error, dict) else None
+            self.journal(f"dsd-neo refused gain {asking['gain']} dB" + (f" ({why})" if why else "") +
+                         f"; gain still {self.guard.gain} dB")
+        return bool(took)
+
+    def stalled(self, tick: float, since: float, seconds: float = STALL_SECONDS):
+        """Why dsd-neo looks stuck, or None: no readings for `seconds` (counted from `since`, a tick, before the first),
+        or its dongle stream inactive that long."""
+        if tick - (self.metrics if self.metrics is not None else since) > seconds:
+            return f"dsd-neo sent no readings for {seconds:g} seconds"
+        if self.inactive is not None and tick - self.inactive > seconds:
+            return f"dsd-neo's dongle stream has been stopped for {seconds:g} seconds"
+        return None
+
+    def clipping(self, as_text: bool):
+        if self.clipped_at is None:
+            return None
+        return {"last": utc_text(self.clipped_at) if as_text else int(self.clipped_at), "percent": self.clip_percent}
+
+    def send_status(self, now: float, tick: float):
+        rf = self.rf(tick) or {}
+        self.send({"type": "status", "frequency": self.frequency, "gainNow": self.guard.gain,
+                   "gain": self.gain_text(), "ppm": self.ppm, "autoPpm": self.auto_ppm, "snr": rf.get("snr"),
+                   "cfo": rf.get("cfo"), "clipping": self.clipping(True)}, now, tick)
+
+    def status(self, now: float, tick: float) -> dict:
+        while self.sent and tick - self.sent[0][0] > HOUR:
+            self.sent.popleft()
+        for radio in [k for k, t in self.heard_radios.items() if tick - t > RADIO_SECONDS]:
+            del self.radios[radio], self.heard_radios[radio]
+        self.server.prune()
+        counts = collections.Counter(kind for _, kind, _ in self.sent)
+        status = {"hour": len(self.sent), "total": self.total, "last": int(self.last) if self.last else None,
+                  "started": int(self.started), "clients": len(self.server.clients), "time": int(now),
+                  "frequency": self.frequency, "gain": self.gain_text(), "gainNow": self.guard.gain, "ppm": self.ppm,
+                  "radios": self.radios, "positionsHour": counts["position"],
+                  "callsHour": sum(1 for _, kind, start in self.sent if kind == "call" and start),
+                  "textsHour": counts["text"], "dataHour": counts["data"], "clipping": self.clipping(False),
+                  "cfo": int(statistics.median(self.carriers)) if self.carriers else None}
+        if self.voice:
+            status["voice"] = self.voice.status()
+        return status
+
+
+#
+# MARK: - dsd-neo
+#
+class Api:
+    """dsd-neo's API (Docs/DMR.md, 5.2): connects to it on 127.0.0.1, retrying while dsd-neo starts, checks it
+    speaks protocol 1, subscribes to calls, event rows and readings, and hands each line on as ("api", message), and
+    each answer to a request (a line with its "id" and no "type") as ("api-answer", message); sends commands
+    (rtl_set_gain). As it opens, the first time and after each reconnection, it hands on ("api-open", None). When the
+    connection closes it connects again, and if it can't within `wait` seconds, it hands on ("api-failed", why)."""
+
+    def __init__(self, port: int, deliver, wait: float = API_WAIT_SECONDS):
+        self.port = port
+        self.deliver = deliver
+        self.wait = wait
+        self.sock = None
+        self.lock = threading.Lock()
+        self.next_id = 2
+        self.stopped = threading.Event()
+        self.connection = None
+
+    def close(self):
+        """Stop reconnecting and release a connection, including an incomplete handshake."""
+        self.stopped.set()
+        with self.lock:
+            sock = self.connection
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def command(self, cmd: str, params: dict | None = None) -> int | None:
+        """Sends a command: its request id, which dsd-neo's answer gives back, or None if it couldn't be sent (the
+        connection closed, or not open again yet)."""
+        with self.lock:
+            if self.sock is None:
+                return None
+            request = {"id": self.next_id, "cmd": cmd} | ({"params": params} if params else {})
+            self.next_id += 1
+            try:
+                self.sock.sendall((json.dumps(request, separators=(",", ":")) + "\n").encode())
+                return request["id"]
+            except OSError:
+                return None
+
+    def _connect(self):
+        deadline = time.monotonic() + self.wait
+        while not self.stopped.is_set() and time.monotonic() < deadline:
+            try:
+                sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
+                with self.lock:
+                    if self.stopped.is_set():
+                        sock.close()
+                        return None
+                    self.connection = sock
+                return sock
+            except OSError:
+                self.stopped.wait(0.2)
+        return None
+
+    def _run(self):
+        first = True
+        while not self.stopped.is_set():
+            sock = self._connect()
+            if sock is None:
+                if self.stopped.is_set():
+                    return
+                self.deliver("api-failed", f"dsd-neo's API didn't answer on port {self.port}" if first else
+                             f"dsd-neo's API closed and didn't open again within {self.wait:g} seconds")
+                return
+            first = False
+            try:
+                sock.settimeout(None)
+                stream = sock.makefile("rb")
+                try:
+                    welcome = json.loads(stream.readline(LONGEST_API_LINE) or b"null")
+                except (ValueError, RecursionError):
+                    welcome = None
+                if not isinstance(welcome, dict) or welcome.get("type") != "welcome":
+                    self.deliver("api-failed", "dsd-neo's API didn't say who it was")
+                    return
+                if welcome.get("protocol") != 1:
+                    self.deliver("api-failed", f"dsd-neo's API speaks protocol {welcome.get('protocol')}, and this "
+                                               "reads protocol 1")
+                    return
+                sock.sendall(b'{"id":1,"cmd":"subscribe","topics":["call","event","metrics"]}\n')
+                with self.lock:
+                    self.sock = sock
+                self.deliver("api-open", None)
+                for raw in stream:
+                    # (a line costs only itself: one that isn't JSON is passed over, and one that can't be read some
+                    # other way is logged too, such as arrays nested deeper than Python 3.11's json reads, whose
+                    # RecursionError used to end this thread: no calls or readings, until the watchdog stopped the
+                    # service 30 seconds on as failed, the hour of voice going with it)
+                    try:
+                        message = json.loads(raw)
+                    except ValueError:
+                        continue
+                    except Exception as error:
+                        log(f"Dropped a line from dsd-neo's API that couldn't be read: {error!r}")
+                        continue
+                    if isinstance(message, dict) and "type" in message:
+                        self.deliver("api", message)
+                    elif isinstance(message, dict) and "id" in message:
+                        self.deliver("api-answer", message)
+            except OSError:
+                pass
+            finally:
+                with self.lock:
+                    self.sock = None
+                    self.connection = None
+                sock.close()
+
+
+class Journal:
+    """Which of dsd-neo's lines go to the journal, besides the one line this writes for each packet and call: what it
+    says as it starts (until it's decoding), each clipping warning, and each other kind of warning at most once a
+    minute. The rest go only to the ring of recent lines (recent.txt)."""
+
+    STARTING_LINES = 80
+
+    def __init__(self):
+        self.started = 0
+        self.decoding = False
+        self.warned = {}
+
+    def keep(self, line: str, tick: float) -> bool:
+        text = ANSI.sub("", line).strip()
+        if not text:
+            return False
+        if not self.decoding:
+            if "Sync:" in text or text.startswith(("Starting RTL async read", "Starting IQ replay reader")):
+                self.decoding = True
+            else:
+                self.started += 1
+                return self.started <= self.STARTING_LINES
+        if "RF Level CLIP" in text:
+            return True  # (dsd-neo repeats one only after 10 seconds; each is what the clip guard judges)
+        if text.startswith(("WARNING", "ERROR", "Error", "FATAL")):
+            kind = re.split(r"\d", text, maxsplit=1)[0]
+            if kind not in self.warned or tick - self.warned[kind] >= WARNING_SECONDS:
+                self.warned[kind] = tick
+                return True
+        return False
+
+
+def read_dump(stream, deliver, recent: collections.deque, journal=log):
+    """dsd-neo's standard error, a line at a time: into the parser, the ring of recent lines and, some of it, the
+    journal. Hands on ("dump-closed", None) when dsd-neo closes it."""
+    parser = DumpParser()
+    keeper = Journal()
+    told = -math.inf
+    voiced = {1: -math.inf, 2: -math.inf}
+    for raw in stream:
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        tick = time.monotonic()
+        recent.append(ANSI.sub("", line))
+        if keeper.keep(line, tick):
+            journal("dsd-neo: " + ANSI.sub("", line).strip())
+        for event in parser.feed(line):
+            # (speech is fifty AMBE frames a second: a few "air" a second are enough, but every decode counts)
+            if event == ("air", False):
+                if tick - told < AIR_SECONDS:
+                    continue
+                told = tick
+            elif event[0] == "voice":
+                if tick - voiced[event[1]] < VOICE_BURST_SECONDS:
+                    continue
+                voiced[event[1]] = tick
+            deliver(*event)
+    deliver("dump-closed", None)
+
+
+#
+# MARK: - The voice port
+#
+class EventQueue(queue.Queue):
+    """The main loop's events. A voice request counts against its client's CLIENT_REQUESTS from the moment it's put here
+    until the main loop takes it (VoiceClient.queued() and handled()), and a request from a client already let go isn't
+    put here at all (the main loop would pass it over). Each client waits for room among its own requests before it
+    reads another, so the queue holds no more than CLIENT_REQUESTS of any one client's, and nothing from the receiver
+    itself is held back or dropped for any of them."""
+
+    def put(self, item, block=True, timeout=None):
+        kind, value = item
+        if kind == "voice-request" and not value[0].queued():
+            return
+        super().put(item, block, timeout)
+
+    def get(self, block=True, timeout=None):
+        item = super().get(block, timeout)
+        if item[0] == "voice-request":
+            item[1][0].handled()
+        return item
+
+
+class VoiceClient:
+    """One connection to the voice port: lines go out from a thread of its own, which waits for the client to take
+    them (a recording may be hundreds of lines, and Bluetooth takes a few KB a second), live lines and answers first,
+    then the next of a recording's; and its requests come in on another, handed on as ("voice-request", (client,
+    message)). Live audio lines a slow client hasn't taken pile up to LIVE_BACKLOG at most: more are dropped, and the
+    seq numbers show the gap; a call's audio-end never is, and waits in turn as an answer does.
+
+    A client that asks faster than it's answered is held back, not let go: while it has CLIENT_REQUESTS requests
+    waiting for the main loop and answers waiting for it to take them, between them, its next line isn't read, and TCP
+    holds the rest back at its end. So a flood costs only the client that sends it: the main loop's queue holds no more
+    than CLIENT_REQUESTS of its requests, and its own answers can't pile up past them. The requests waiting used to
+    share one bound across every client, and whichever client's request came while it was full was let go: while one
+    client flooded, the others were closed for asking.
+
+    A client that hasn't taken all of a line in SEND_SECONDS, has more than ANSWER_BACKLOG answers (audio-ends among
+    them) or recordings waiting for it, or sends a line longer than LONGEST_REQUEST, is let go. One that asks for
+    nothing is kept however long (an app that wants only live voice is idle between calls; VoiceServer's PEER_CLIENTS
+    is what keeps one address from holding many places). A client let go keeps its place among VoiceServer's clients
+    until the main loop has taken the last of its requests, so one that sends its share and goes, again and again,
+    can't fill the queue either. `live` is whether it asked for live voice; `peer` is the address it connected from,
+    or None from the receiver itself."""
+
+    def __init__(self, conn: socket.socket, deliver, gone, peer=None):
+        self.conn = conn
+        self.deliver = deliver
+        self.gone = gone
+        self.peer = peer
+        self.live = False
+        self.closed = False
+        # (both threads wait on it, the writer for lines and the reader for room, so it's notify_all() throughout)
+        self.condition = threading.Condition()
+        self.lines = collections.deque()  # (bytes, whether it's a live audio line, which may be dropped)
+        self.backlog = 0  # live audio lines among them
+        self.recordings = collections.deque()  # generators of a recording's lines
+        self.requests = 0  # its requests on the main loop's queue (EventQueue)
+
+    def start(self):
+        threading.Thread(target=self._write, daemon=True).start()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def send(self, message: dict):
+        self._queue(encode_line(message), False)
+
+    def send_live(self, data: bytes, droppable: bool = True):
+        self._queue(data, droppable)
+
+    def _queue(self, data: bytes, droppable: bool):
+        with self.condition:
+            if self.closed:
+                return
+            if droppable and self.backlog >= LIVE_BACKLOG:
+                return
+            flooded = not droppable and len(self.lines) - self.backlog >= ANSWER_BACKLOG
+            if not flooded:
+                self.lines.append((data, droppable))
+                self.backlog += droppable
+                self.condition.notify_all()
+        if flooded:
+            self.close()
+
+    def send_recording(self, lines):
+        with self.condition:
+            if self.closed:
+                return
+            flooded = len(self.recordings) >= ANSWER_BACKLOG
+            if not flooded:
+                self.recordings.append(lines)
+                self.condition.notify_all()
+        if flooded:
+            self.close()
+
+    def queued(self) -> bool:
+        """One of its requests is going on the main loop's queue (EventQueue.put): False, and not counted, once it's
+        been let go."""
+        with self.condition:
+            if self.closed:
+                return False
+            self.requests += 1
+            return True
+
+    def handled(self):
+        """The main loop has taken one of its requests off the queue (EventQueue.get): room for another, and once it's
+        been let go and that was the last, its place given back."""
+        with self.condition:
+            self.requests -= 1
+            self.condition.notify_all()
+            done = self.closed and self.requests == 0
+        if done:
+            self.gone(self)
+
+    def _room(self) -> bool:
+        """Waits until it has fewer than CLIENT_REQUESTS requests and answers outstanding: False if it's let go
+        meanwhile."""
+        with self.condition:
+            while not self.closed and self.requests + len(self.lines) - self.backlog + len(self.recordings) >= \
+                    CLIENT_REQUESTS:
+                self.condition.wait()
+            return not self.closed
+
+    def _next(self):
+        """The next bytes to send, waiting for some, or None once it's closed. An answer taken makes room for the
+        reader, which may be waiting for it to go."""
+        with self.condition:
+            while True:
+                if self.closed:
+                    return None
+                if self.lines:
+                    data, droppable = self.lines.popleft()
+                    self.backlog -= droppable
+                    if not droppable:
+                        self.condition.notify_all()
+                    return data
+                while self.recordings:
+                    data = next(self.recordings[0], None)
+                    if data is not None:
+                        return data
+                    self.recordings.popleft()
+                    self.condition.notify_all()
+                self.condition.wait()
+
+    def _write(self):
+        try:
+            while True:
+                data = self._next()
+                if data is None:
+                    break
+                self._send(data)
+        except OSError:
+            pass
+        except Exception as e:  # (a bug: the client let go, rather than kept with nothing writing to it)
+            log(f"Couldn't write to a voice client: {e!r}")
+        finally:
+            self.close()
+
+    def _send(self, data: bytes):
+        """All of `data` (a line), as fast as the client takes it, or TimeoutError if it hasn't taken all of it in
+        SEND_SECONDS. That's for the whole line, on the monotonic clock: it used to be for each wait for room in the
+        socket's buffer, so a client that took a byte every 29 seconds was never let go, and kept its thread and its
+        lines for good. (Not settimeout(), which would time the other thread's waiting for requests out too.)"""
+        receiver.send_line(self.conn, data, SEND_SECONDS)
+
+    def _read(self):
+        try:
+            for raw in request_lines(self.conn, LONGEST_REQUEST):
+                # (not another line while it has CLIENT_REQUESTS outstanding: nothing more is read from it, and TCP
+                # holds the rest back at its end)
+                if not self._room():
+                    return
+                # (RecursionError: arrays or objects nested deeper than Python 3.11's json reads, a thousand or so,
+                # which a line well under LONGEST_REQUEST can be)
+                try:
+                    message = json.loads(raw)
+                except (ValueError, RecursionError):
+                    message = None
+                if isinstance(message, dict):
+                    self.deliver("voice-request", (self, message))
+                else:
+                    self.send({"type": "error", "message": "a request is a JSON object on a line of its own"})
+        except OSError:
+            pass
+        except Exception as e:  # (a bug: the client let go, its slot given back, rather than kept with no one reading)
+            log(f"Couldn't read from a voice client: {e!r}")
+        finally:
+            self.close()
+
+    def close(self):
+        with self.condition:
+            if self.closed:
+                return
+            self.closed = True
+            self.condition.notify_all()
+            done = self.requests == 0  # (otherwise handled() gives its place back, once the last is taken)
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)  # wakes the other thread
+        except OSError:
+            pass
+        self.conn.close()
+        if done:
+            self.gone(self)
+
+
+def unsent_at_most(conn: socket.socket, count: int):
+    """Holds what `conn` takes that TCP hasn't sent yet to about `count` bytes: past that, select() doesn't find it
+    writable and send(MSG_DONTWAIT) takes no more, so the rest waits in the writer's own queue (VoiceClient). Where the
+    system has no TCP_NOTSENT_LOWAT, a small send buffer does much the same."""
+    option = getattr(socket, "TCP_NOTSENT_LOWAT", None)
+    try:
+        if option is not None:
+            conn.setsockopt(socket.IPPROTO_TCP, option, count)
+        else:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, count)
+    except OSError:
+        pass
+
+
+def peer_address(address):
+    """Who a voice client is, for PEER_CLIENTS and the journal: the address it connected from, an IPv4 client's as IPv4
+    (the listener takes both, so one comes as ::ffff:192.168.1.20), without an IPv6 address's scope; and whether that's
+    the receiver's own (127.0.0.1 or ::1)."""
+    host = str(address[0]).split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host, False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return str(ip), ip.is_loopback
+
+
+class VoiceServer:
+    """Port 4411 (Docs/DMR.md, section 9.3), IPv4 and IPv6, JSON lines both ways: each client is sent `greeting()` as it
+    connects, then what it asks for (Voice.request()), its requests handed to `deliver` (which the service changes
+    once its main loop is running); live() sends a line to every client that asked for live voice, from the main loop,
+    without waiting.
+
+    At most VOICE_CLIENTS at once, and PEER_CLIENTS from any one address, so that one device, or a program gone wrong
+    that connects again and again, can't take every place. A client that comes when there's none for it is told
+    {"type": "error", "message": "too many clients"} and let go (it used to be let go without a word). The receiver's
+    own address isn't held to PEER_CLIENTS: the Bluetooth bridge connects from there for every phone it relays, so a
+    household's phones over Bluetooth would have shared four places; the bridge holds each phone to
+    MAX_VOICE_STREAMS_PER_DEVICE (four) streams to this port itself.
+
+    Each client's socket holds no more than VOICE_UNSENT_BYTES that TCP hasn't sent, so a slow client's live lines wait
+    in its backlog, where they can be dropped, and not in the kernel. Over Bluetooth that doesn't make the link's speed
+    felt here, though: the bridge hands what it reads to BlueZ far faster than the link carries it, and BlueZ queues
+    notifications without telling it when they've gone (airbear-bridge, at the top), so a phone over Bluetooth is a
+    fast client to this port unless the bridge itself falls behind."""
+
+    def __init__(self, port: int, greeting, deliver):
+        self.port = port
+        self.greeting = greeting
+        self.deliver = deliver
+        self.clients = set()
+        self.lock = threading.Lock()
+        self.refusing = False  # (said once in the journal, until a client is taken again)
+        self.listener = receiver.tcp_listener(port, "serve voice")  # (waiting while another program has the port)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        accept_connections(self.listener, self._take)
+
+    def _take(self, conn: socket.socket, address):
+        # (what can fail before the client takes a place, and if starting its threads fails, the place given back)
+        keep_alive(conn)
+        unsent_at_most(conn, VOICE_UNSENT_BYTES)
+        host, local = peer_address(address)
+        with self.lock:
+            if len(self.clients) >= VOICE_CLIENTS:
+                why = f"{VOICE_CLIENTS} clients connected already"
+            elif not local and sum(1 for c in self.clients if c.peer == host) >= PEER_CLIENTS:
+                why = f"{PEER_CLIENTS} connected from there already"
+            else:
+                why = None
+                # (greeted as it takes its place, under the lock greet() lists the clients with, so that one taken as
+                # the greeting changes is sent either the new one or the old one and then the new)
+                greeting = (self.greeting() + "\n").encode("ascii")
+                client = VoiceClient(conn, lambda kind, value: self.deliver(kind, value), self._gone,
+                                     None if local else host)
+                client._queue(greeting, False)
+                self.clients.add(client)
+        if why:
+            self._refuse(conn, host, why)
+            return
+        self.refusing = False
+        try:
+            client.start()
+        except Exception:
+            client.close()
+            raise
+
+    def _refuse(self, conn: socket.socket, host: str, why: str):
+        """Tells a client there's no place for it, and lets it go, without waiting, since this is the thread that
+        accepts: the line fits the new connection's empty send buffer. What the client sent already is read and
+        dropped first (a few KB at most), since closing with it unread would reset the connection, and the client could
+        lose the line. The journal says so once, until a client is taken again (one connecting again and again would
+        fill it)."""
+        try:
+            conn.send(encode_line({"type": "error", "message": "too many clients"}), socket.MSG_DONTWAIT)
+            conn.shutdown(socket.SHUT_WR)
+            conn.setblocking(False)
+            for _ in range(4):
+                if not conn.recv(4096):
+                    break
+        except OSError:
+            pass
+        conn.close()
+        if not self.refusing:
+            self.refusing = True
+            log(f"Turned a voice client from {host} away: {why} (any more turned away go unsaid until one is taken)")
+
+    def _gone(self, client: VoiceClient):
+        with self.lock:
+            self.clients.discard(client)
+
+    def clients_now(self) -> list:
+        with self.lock:
+            return list(self.clients)
+
+    def greet(self):
+        """Every client sent `greeting()` again, after whatever it has waiting already (Voice.switch(), once what the
+        greeting says has changed). Each is sent it outside the lock, since a client with too much waiting is let go,
+        and letting go takes the lock."""
+        clients = self.clients_now()
+        greeting = (self.greeting() + "\n").encode("ascii")
+        for client in clients:
+            client._queue(greeting, False)
+
+    def live(self, message: dict):
+        """An audio line may be dropped for a slow client (VoiceClient's LIVE_BACKLOG); anything else (audio-end)
+        never is."""
+        data = encode_line(message)
+        droppable = message["type"] == "audio"
+        for client in self.clients_now():
+            if client.live:
+                client.send_live(data, droppable)
+
+
+class AudioTap:
+    """dsd-neo's decoded voice: UDP datagrams on 127.0.0.1, each handed on as ("audio", bytes) from a thread of its
+    own. The port is taken as it's made, before dsd-neo starts, and `port` is the one dsd-neo is to send to: the one
+    asked for, or, if another program has that, any free port on 127.0.0.1 (OSError if there's none). dsd-neo used to
+    be told the port asked for though this didn't hold it, and every call's voice went to whatever did, or nowhere,
+    while this tried for it again every 10 seconds; holding dsd-neo back until the port was free would have held the
+    positions and calls back too.
+
+    Any program on the receiver can send to a port on 127.0.0.1, so only datagrams from 127.0.0.1 count, and only from
+    the port the first of them came from: dsd-neo sends every datagram from the one socket it opens as it starts. The
+    rest are dropped, and said so once. (A program that sent first, before anyone talked and dsd-neo had voice to
+    send, would be taken for dsd-neo: then it's dsd-neo's datagrams that are dropped, and the journal says so.)"""
+
+    def __init__(self, port: int, deliver):
+        self.deliver = deliver
+        self.sender = None  # dsd-neo's port, once its first datagram has come
+        self.refused = 0
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self.sock.bind(("127.0.0.1", port))
+        except OSError as e:
+            try:
+                self.sock.bind(("127.0.0.1", 0))
+            except OSError:
+                self.sock.close()
+                raise
+            log(f"Can't take dsd-neo's voice on UDP port {port} ({e.strerror}); is another program using it? It goes "
+                f"to port {self.sock.getsockname()[1]} instead")
+        self.port = self.sock.getsockname()[1]
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                data, (host, port) = self.sock.recvfrom(65536)
+            except OSError:
+                time.sleep(1)
+                continue
+            if self.sender is None and host == "127.0.0.1":
+                self.sender = port
+            if host != "127.0.0.1" or port != self.sender:
+                if not self.refused:
+                    log(f"Dropping datagrams sent to dsd-neo's voice port from {host}:{port}, which isn't dsd-neo" +
+                        (f" (127.0.0.1:{self.sender})" if self.sender is not None else ""))
+                self.refused += 1
+                continue
+            self.deliver("audio", data)
+
+
+#
+# MARK: - Main
+#
+def settings(config: dict):
+    """DMR_FREQUENCY, DMR_GAIN, DMR_AUTO_PPM and DMR_VOICE: (the frequency as given, in Hz, the fixed gain or None for
+    auto, auto-ppm, voice). All but DMR_AUTO_PPM are checked as airbear apply checks them (receiver.setting_problem, so
+    nothing unchecked goes on dsd-neo's command line), and one that wouldn't do is logged, with why, and is its
+    default."""
+
+    def checked(key: str, lower: bool = True) -> str:
+        value = config.get(key, DEFAULTS[key]).strip()
+        value = value.lower() if lower else value
+        problem = receiver.setting_problem(key, value)
+        if problem:
+            log(f"{key}={value} in airbear.conf: {problem} Using {DEFAULTS[key]}.")
+            return DEFAULTS[key]
+        return value
+
+    frequency, gain, voice = checked("DMR_FREQUENCY", lower=False), checked("DMR_GAIN"), checked("DMR_VOICE")
+    return frequency, receiver.dmr_frequency(frequency), None if gain == "auto" else float(gain), \
+        is_yes(config.get("DMR_AUTO_PPM", "no")), voice == "yes"
+
+
+def decoder_command(decoder: str, index: str, frequency: str, gain: int, ppm: int, api_port: int,
+                    auto_ppm: bool, audio_port: int | None = None, replay: str | None = None,
+                    loop: bool = False) -> list:
+    """dsd-neo's command line: DMR only (-fs), its own RTL-SDR input on the dongle by index (48 kHz DSP bandwidth, no
+    squelch, the monitor volume, which doesn't matter here), the voice it decodes to 127.0.0.1:`audio_port` (-o udp)
+    or nowhere (-o null), no terminal interface, the dump (-Z) and the API on 127.0.0.1. For the tests on a Pi, an I/Q
+    WAV (`replay`) in place of the dongle, at the pace it was recorded, and over and over with `loop`."""
+    start = [sys.executable, decoder] if decoder.endswith(".py") else [decoder]
+    source = ["--iq-replay", replay, "--iq-replay-rate", "realtime"] + (["--iq-loop"] if loop else []) if replay \
+        else ["-i", f"rtl:{index}:{frequency}:{gain}:{ppm}:48:0:2"]
+    output = f"udp:127.0.0.1:{audio_port}" if audio_port else "null"
+    return start + ["-fs"] + source + ["-o", output, "--frontend", "none", "-Z", "--api", str(api_port)] + \
+        (["--auto-ppm"] if auto_ppm else [])
+
+
+def stop(process: subprocess.Popen):
+    """dsd-neo and anything it started (its own process group)."""
+    for sig, wait in ((signal.SIGTERM, STOP_SECONDS), (signal.SIGKILL, STOP_SECONDS)):
+        try:
+            os.killpg(process.pid, sig)
+        except OSError:
+            return
+        try:
+            process.wait(wait)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="AirBear DMR: serves the DMR radios dsd-neo hears on a TCP port.")
+    parser.add_argument("--port", type=int, default=receiver.DMR_PORT,
+                        help=f"the feed's TCP port (default {receiver.DMR_PORT})")
+    parser.add_argument("--voice-port", type=int, default=receiver.DMR_VOICE_PORT,
+                        help=f"the voice's TCP port (default {receiver.DMR_VOICE_PORT})")
+    parser.add_argument("--api-port", type=int, default=API_PORT, help=f"dsd-neo's API port (default {API_PORT})")
+    parser.add_argument("--audio-port", type=int, default=AUDIO_PORT,
+                        help=f"the UDP port dsd-neo sends its voice to (default {AUDIO_PORT})")
+    parser.add_argument("--decoder", default=receiver.DSDNEO, help="dsd-neo, or a stand-in (test/fake-dsd-neo.py)")
+    parser.add_argument("--config", default=receiver.CONFIG_PATH, help="airbear.conf")
+    parser.add_argument("--run-dir", help=f"for the status file and dsd-neo's working directory ({receiver.RUN_DIR})")
+    parser.add_argument("--state-dir", help="for the gains remembered (default /var/lib/airbear, or with --run-dir, "
+                                            "its state/)")
+    parser.add_argument("--dongle", metavar="INDEX[:SERIAL]", help="this dongle, not the DMR job's (no correction)")
+    parser.add_argument("--usb-root", help="with --dongle: watch the dongle in this sysfs (the tests' own)")
+    parser.add_argument("--usb-dev", help=argparse.SUPPRESS)  # the tests' own /dev/bus/usb
+    parser.add_argument("--stall-seconds", type=float, default=STALL_SECONDS, help=argparse.SUPPRESS)
+    # (the tests on a Pi: the real dsd-neo replays an I/Q WAV, at the pace it was recorded, in place of a dongle)
+    parser.add_argument("--iq-replay", metavar="WAV", help=argparse.SUPPRESS)
+    parser.add_argument("--iq-loop", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    run_dir = args.run_dir or receiver.RUN_DIR
+    state_dir = args.state_dir or (os.path.join(run_dir, "state") if args.run_dir else receiver.STATE_DIR)
+    # (receiver.DMR_STATUS_PATH and DMR_GAIN_PATH, which "airbear status" and airbear apply use, unless the tests move
+    # their directories)
+    status_path = os.path.join(run_dir, os.path.basename(receiver.DMR_STATUS_PATH))
+    work_dir = os.path.join(run_dir, "dmr")
+    gain_path = os.path.join(state_dir, os.path.basename(receiver.DMR_GAIN_PATH))
+    os.makedirs(work_dir, exist_ok=True)
+    os.makedirs(state_dir, exist_ok=True)
+
+    def clear_status():
+        try:
+            os.remove(status_path)
+        except OSError:
+            pass
+
+    clear_status()
+    config = receiver.read_config(args.config)
+    if config.get("DMR_DONGLE", "auto").strip().lower() == "none":
+        sleep_forever("DMR is switched off (DMR_DONGLE=none in /etc/airbear/airbear.conf)")
+
+    events = EventQueue()
+
+    def deliver(kind, value):
+        events.put((kind, value))
+
+    # the ports are open while the dongle is awaited, as the other feeds' are
+    frequency_text, frequency, fixed_gain, auto_ppm, voice_on = settings(config)
+    version = receiver.package_version()
+    voice = Voice(on=voice_on, version=version)
+    feed = Feed(None, frequency, ClipGuard(fixed_gain), 0, auto_ppm, version, voice=voice)
+    feed.server = LineServer(args.port, greeting=feed.hello)
+    # (while the dongle is awaited nothing is kept, and the main loop isn't running: requests are answered as they come)
+    voice.server = VoiceServer(args.voice_port, greeting=voice.hello, deliver=lambda kind, value: voice.request(*value))
+
+    tcxo = True
+    if args.iq_replay and not args.dongle:
+        args.dongle = "0"
+    if args.dongle:
+        index, _, serial = args.dongle.partition(":")
+        dongle = Dongle(int(index), "", serial)
+        key = serial or f"#{index}"
+        watch = DongleWatch(dongle, [dongle], root=args.usb_root) if args.usb_root and serial else None
+        if watch and watch.node and args.usb_dev:
+            watch.node = watch.node.replace("/dev/bus/usb", args.usb_dev, 1)
+        ppm = 0
+    else:
+        # (dsd-neo takes its dongle by index; what was found goes to DongleWatch and correction_for too, rather than
+        # each looking again, with rtl_test)
+        choice, dongles = receiver.wait_for_role_dongle("dmr")
+        if choice == "none":
+            sleep_forever("DMR is switched off (DMR_DONGLE=none in /etc/airbear/airbear.conf)")
+        index = str(choice.index)
+        config = receiver.read_config(args.config)  # (setup may have changed it while this waited)
+        frequency_text, frequency, fixed_gain, auto_ppm, voice_on = settings(config)
+        voice.switch(voice_on)  # (the clients that came while this waited told again, if DMR_VOICE has changed)
+        watch = DongleWatch(choice, dongles)
+        key = receiver.dongle_key(choice, dongles)
+        tcxo = receiver.has_tcxo(choice)
+        # (none for a TCXO dongle; a generic one's measured error is good to several ppm at best, against DMR's 4.5)
+        ppm = receiver.correction_for("dmr", config, found=(choice, dongles))
+
+    remembered = receiver.remembered_dmr_gain(key, gain_path) if fixed_gain is None else None
+    ceiling = receiver.remembered_dmr_ceiling(key, gain_path) if fixed_gain is None else None
+    feed.frequency, feed.ppm, feed.auto_ppm = frequency, ppm, auto_ppm
+    feed.guard = ClipGuard(fixed_gain, remembered, ceiling=ceiling)
+    log(f"Decoding DMR at {receiver.dmr_frequency_text(frequency)} from " +
+        (f"{os.path.basename(args.iq_replay)} (replayed)" if args.iq_replay else f"dongle {key}") +
+        f", gain {feed.guard.gain} dB" + (" (auto)" if feed.guard.auto else "") +
+        (f", correcting {ppm} ppm" if ppm else "") + (", correcting itself (DMR_AUTO_PPM)" if auto_ppm else "") +
+        f"; serving on TCP port {args.port}, " +
+        (f"voice on {args.voice_port}" if voice_on else "voice off (DMR_VOICE=no)"))
+    if not tcxo:
+        log(f"Dongle {key} has no TCXO: DMR decodes only within about 2 kHz of the channel, so it may not decode "
+            "(Nooelec SMArt, RTL-SDR Blog V3 and V4 dongles have one)")
+
+    voice.server.deliver = deliver
+    # (dsd-neo sends its voice only to a port this holds already: AudioTap says why)
+    audio_port = None
+    if voice_on:
+        try:
+            tap = AudioTap(args.audio_port, deliver)
+            tap.start()
+            audio_port = tap.port
+        except OSError as e:
+            log(f"Can't take dsd-neo's voice on any UDP port ({e.strerror}), so there's none until airbear-dmr starts "
+                "again")
+            voice.switch(False)
+    recent = collections.deque(maxlen=RECENT_LINES)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DSD_NEO_")} | {"HOME": work_dir}
+    command = decoder_command(os.path.abspath(args.decoder), index, frequency_text, feed.guard.gain, ppm,
+                              args.api_port, auto_ppm, audio_port,
+                              os.path.abspath(args.iq_replay) if args.iq_replay else None, args.iq_loop)
+    process = subprocess.Popen(command, cwd=work_dir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, start_new_session=True)
+    threading.Thread(target=read_dump, args=(process.stderr, deliver, recent), daemon=True).start()
+    api = Api(args.api_port, deliver)
+    api.start()
+
+    # SIGTERM (systemctl stop) and Ctrl-C only set the flag the loop checks, which it does at least every LOOP_SECONDS.
+    # A handler runs in the main thread between any two of its steps, inside events.get() too, where the thread holds
+    # the queue's lock; one that put a stop event on the queue waited there for that lock, which the thread it had
+    # interrupted would never let go, and "systemctl stop" hung for 90 seconds until systemd killed the service. So
+    # nothing that takes a lock, logs or touches anything the loop uses goes in the handler.
+    stopping = []
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: stopping.append(True))
+
+    # (`now`, the receiver's clock, for the times the lines and files give; `tick`, the monotonic clock, for every wait:
+    # see "Two clocks" at the top)
+    started = time.monotonic()
+    written = watched = reported = -math.inf
+    failed = None
+    while not stopping and not failed:
+        try:
+            kind, value = events.get(timeout=LOOP_SECONDS)
+        except queue.Empty:
+            kind, value = None, None
+        now, tick = time.time(), time.monotonic()
+        # An event that raises costs only itself: what comes over the air, or from dsd-neo, may still hold something
+        # nothing here foresaw, and letting it end the service would take the hour of voice kept in memory with it (and
+        # a radio sending the packet again would end it again after every restart)
+        try:
+            if kind == "audio":
+                voice.audio(value, tick)
+            elif kind == "voice-request":
+                if not value[0].closed:
+                    voice.request(*value)
+            elif kind == "voice":
+                voice.voice_burst(value, tick)
+            elif kind == "packet":
+                feed.packet(value, now, tick)
+            elif kind == "api":
+                feed.api(value, now, tick)
+            elif kind == "air":
+                feed.guard.heard(tick, value)
+            elif kind == "clip":
+                feed.clipped(value, now, tick)
+            elif kind == "hot":
+                feed.guard.hot(tick)
+            elif kind == "color":
+                feed.calls.color_code = value
+            elif kind == "api-answer":
+                # (a change of gain is the gain once dsd-neo has taken it, and only then remembered, with the ceiling)
+                if feed.answered(value, now, tick):
+                    try:
+                        receiver.remember_dmr_gain(key, feed.guard.gain, now, gain_path, feed.guard.memory(now, tick))
+                    except OSError:
+                        pass
+            elif kind == "api-open":
+                started = tick
+                feed.guard.reconnected()  # (a change of gain it never answered goes again)
+            elif kind == "api-failed":
+                failed = value
+        except Exception as error:
+            where = traceback.extract_tb(error.__traceback__)[-1]
+            log(f"Dropped a {kind} event that failed: {type(error).__name__} in {where.name}, line {where.lineno}: "
+                f"{error}")
+
+        # (the calls whose ends have waited long enough: sent from here, as the events above are, so one that fails
+        # costs only itself)
+        try:
+            feed.tick(now, tick)
+        except Exception as error:
+            where = traceback.extract_tb(error.__traceback__)[-1]
+            log(f"Dropped a call's end that failed: {type(error).__name__} in {where.name}, line {where.lineno}: "
+                f"{error}")
+        voice.tick(tick)
+        # (a change of gain waits for the air to be quiet: dsd-neo reopens the dongle for it)
+        gain = feed.adjust(tick)
+        if gain is not None:
+            feed.guard.sent(api.command("rtl_set_gain", {"value": gain}))
+
+        if process.poll() is not None:
+            failed = f"dsd-neo stopped (exit status {process.returncode})"
+        elif not failed:
+            failed = feed.stalled(tick, started, args.stall_seconds)
+        if tick - watched >= WATCH_SECONDS and not failed:
+            watched = tick
+            if watch and not watch.present():
+                failed = f"Dongle {key} was unplugged"
+        if tick - reported >= REPORT_SECONDS:
+            reported = tick
+            feed.send_status(now, tick)
+        if tick - written >= STATUS_SECONDS:
+            written = tick
+            try:
+                write_json(status_path, feed.status(now, tick))
+            except OSError:
+                pass
+
+    clear_status()
+    stop(process)
+    # (systemd stops dsd-neo along with this, so its going is no failure when it's stopping)
+    if failed and not stopping:
+        try:
+            with open(os.path.join(work_dir, "recent.txt"), "w") as f:
+                f.write("\n".join(recent) + "\n")
+        except OSError:
+            pass
+        log(failed + (f"; dsd-neo's last lines are in {work_dir}/recent.txt" if recent else ""))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,16 @@
+[Unit]
+Description=AirBear datalink server (ACARS and VDL2 messages for the app, TCP ports 15550 and 15555)
+PartOf=airbear.target
+After=network.target
+
+[Service]
+User=airbear
+ExecStart=/usr/lib/airbear/airbear-datalink
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/airbear /var/lib/airbear

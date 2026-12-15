@@ -1,0 +1,20 @@
+{
+  "description": "atc-pi2 on 23 October 2026: two dongles, ADS-B on RTLAPRS1 (which hears aircraft and APRS) and APRS on RTLADSB1, whose antenna path hears next to nothing, so APRS has heard nothing in six days. Not claimed yet: the first app to manage it claims it.",
+  "receiver": {"name": "atc-pi2", "addresses": ["192.168.1.20"], "id": "6f1c2a4e-5b7d-4e0a-9c3b-0d2e8f7a1b23"},
+  "admin": {"code": "K7QF-M2XD", "claimed": false},
+  "conf": {},
+  "dongles": [
+    {"index": 0, "serial": "RTLADSB1", "name": "Realtek, RTL2838UHIDIR", "usb": "3-1",
+     "hears": {"adsb": 18, "uat": 0, "vdl2": 0, "acars": 0, "ais": 0, "aprs": 0}},
+    {"index": 1, "serial": "RTLAPRS1", "name": "Realtek, RTL2838UHIDIR", "usb": "1-1",
+     "hears": {"adsb": 397, "uat": 0, "vdl2": 0, "acars": 0, "ais": 0, "aprs": 2}}
+  ],
+  "remembered": {"roles": {"RTLAPRS1": "adsb", "RTLADSB1": "aprs"}, "how": "detected"},
+  "corrections": {"RTLADSB1": {"ppm": 50, "measured": 1792786000}},
+  "clients": {"30047": 1, "8001": 1},
+  "status": {
+    "aprs": {"hour": 0, "total": 0, "last": null, "startedAgo": 518400, "clients": 1},
+    "gps": {"device": "/dev/ttyUSB0 at 4800 baud", "fix": true, "latitude": 33.6407, "longitude": -84.4277, "satellites": 9}
+  },
+  "delay": 10
+}

@@ -1,0 +1,19 @@
+[Unit]
+Description=AirBear Bluetooth bridge (the app's feeds over Bluetooth LE)
+# Needs bluetoothd, and restarts with it so the GATT service and advertisement are registered again
+After=bluetooth.service
+Requires=bluetooth.service
+PartOf=airbear.target bluetooth.service
+
+[Service]
+User=airbear
+ExecStartPre=+/usr/lib/airbear/airbear-unblock-bluetooth
+ExecStart=/usr/lib/airbear/airbear-bridge
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/airbear

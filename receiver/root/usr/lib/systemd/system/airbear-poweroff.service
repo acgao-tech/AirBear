@@ -1,0 +1,6 @@
+[Unit]
+Description=Power off at the AirBear app's request
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl poweroff

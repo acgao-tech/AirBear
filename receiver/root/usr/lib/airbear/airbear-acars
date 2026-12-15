@@ -1,0 +1,35 @@
+#!/bin/sh
+#
+# ACARS: runs acarsdec, the ACARS decoder that comes with AirBear (with libacars for the ADS-C, CPDLC and other
+# messages ACARS carries), on the ACARS dongle, on the channels in ACARS_FREQUENCIES (North America's by default), at
+# ACARS_GAIN. It sends each message, as one line of JSON, to airbear-datalink on UDP 127.0.0.1:15550, which serves
+# them to the app on TCP port 15550: acarsdec writes to files, UDP or MQTT, but can't serve TCP.
+#
+# "airbear dongle acars index" waits for the dongle, so a missing one doesn't restart this service over and over. If
+# the dongle goes away while running, acarsdec exits, systemd starts this again, and it waits again. acarsdec takes
+# the dongle by index: it reads any 8-character argument as a serial number, and anything else as an index.
+#
+set -eu
+
+INDEX=$(airbear dongle acars index)
+if [ "$INDEX" = none ]; then
+  echo "ACARS is switched off (ACARS_DONGLE=none in /etc/airbear/airbear.conf)"
+  exec sleep infinity
+fi
+
+# "-g 40 130.025 130.450 131.125 131.550 131.725": the gain (-10 for automatic) and the channels in MHz
+TUNING=$(airbear tuning acars)
+# the dongle's frequency error in ppm (measured the first time it's used: see "Frequency correction" in
+# airbear_receiver.py); 25 kHz channels at 131 MHz need it
+PPM=$(airbear correction acars)
+CORRECTION=""
+if [ "$PPM" != 0 ]; then
+  CORRECTION="-p $PPM"
+fi
+echo "Decoding ACARS from dongle $INDEX: $TUNING${CORRECTION:+ (correcting $PPM ppm)}"
+
+# Uplinks and empty messages (link tests, acknowledgements) are kept: they're data too, and the app can hide them.
+# Nothing goes anywhere but airbear-datalink: no StatsD, no MQTT, no community feed.
+# shellcheck disable=SC2086
+exec /usr/lib/airbear/acarsdec -i "$(hostname)" --output json:udp:host=127.0.0.1,port=15550 --rtlsdr "$INDEX" $CORRECTION \
+  $TUNING

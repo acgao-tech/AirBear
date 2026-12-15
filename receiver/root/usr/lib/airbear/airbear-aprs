@@ -1,0 +1,219 @@
+#!/usr/bin/python3
+#
+# APRS: serves the packets this receiver hears as KISS on TCP port 8001, for the app.
+#
+# rtl_fm tunes the APRS dongle to APRS_FREQUENCY (144.39 MHz unless set) and Direwolf decodes its audio. Direwolf hands
+# each frame over as KISS on a pseudo-terminal, and this passes it on, whole and as it is, to every client. Direwolf's
+# own KISS TCP port takes three clients at most and never notices one that went away without a word (a phone out of
+# range, a Mac asleep, a VPN that dropped) while nothing is heard, so three of those locked the app out until Direwolf
+# restarted. Here any number of clients connect, and TCP keepalive lets go of the ones that have gone.
+#
+# The port is open while the dongle is awaited. Writes the packets heard to /run/airbear/aprs.json for "airbear status".
+# If rtl_fm or Direwolf stops, or the dongle is unplugged (which rtl_fm doesn't notice: it hangs), this stops too, and
+# systemd starts it again, on whichever dongle has the APRS job by then.
+#
+import collections
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/lib/airbear")
+
+from airbear_receiver import (APRS_STATUS_PATH, DEFAULTS, RUN_DIR, DongleWatch, LineServer, correction_for,
+                              device_spec, log, read_config, sleep_forever, wait_for_role_dongle, write_json)
+
+PORT = 8001
+DIREWOLF_CONF = "/usr/lib/airbear/direwolf.conf"
+SAMPLE_RATE = "24000"  # rtl_fm's audio rate when it isn't given one
+STATUS_SECONDS = 5
+HOUR = 3600
+TERMINAL_SECONDS = 15  # for Direwolf to say where its KISS terminal is
+STOP_SECONDS = 5
+FEND = b"\xc0"
+LONGEST_FRAME = 4096  # an AX.25 frame is at most about 330 bytes, twice that escaped; anything longer is garbage
+
+
+class Relay:
+    """KISS from Direwolf's terminal out to the app's clients, a whole frame at a time, so a client that falls behind
+    is dropped between frames rather than in the middle of one; and the counts for the status."""
+
+    def __init__(self, server: LineServer, started: float | None = None):
+        self.server = server
+        self.buffer = b""
+        self.recent = collections.deque()
+        self.total = 0
+        self.last = None
+        self.started = started if started is not None else time.time()
+
+    def feed(self, data: bytes, now: float):
+        self.buffer += data
+        while True:
+            start = self.buffer.find(FEND)
+            if start < 0:
+                self.buffer = b""
+                return
+            end = self.buffer.find(FEND, start + 1)
+            if end < 0:
+                self.buffer = self.buffer[start:]
+                if len(self.buffer) > LONGEST_FRAME:
+                    self.buffer = b""
+                return
+            frame = self.buffer[start:end + 1]
+            # the closing FEND stays: it may open the next frame too
+            self.buffer = self.buffer[end:]
+            if len(frame) > 2:
+                self.server.send_data(frame)
+                # a data frame (the port in the high nibble, 0 in the low) is a packet heard
+                if frame[1] & 0x0F == 0:
+                    self.total += 1
+                    self.last = now
+                    self.recent.append(now)
+
+    def status(self, now: float) -> dict:
+        while self.recent and now - self.recent[0] > HOUR:
+            self.recent.popleft()
+        self.server.prune()
+        return {"hour": len(self.recent), "total": self.total, "last": int(self.last) if self.last else None,
+                "started": int(self.started), "clients": len(self.server.clients), "time": int(now)}
+
+
+def commands(device: str, frequency: str, ppm: int = 0) -> tuple[list, list]:
+    """rtl_fm's command line and Direwolf's: rtl_fm corrected for the dongle's frequency error (`ppm`), audio from it
+    on Direwolf's standard input, KISS out on a pseudo-terminal (-p), and nothing on the network (direwolf.conf has
+    KISSPORT 0)."""
+    tuner = ["rtl_fm", "-d", device] + (["-p", str(ppm)] if ppm else []) + ["-f", frequency, "-"]
+    decoder = ["direwolf", "-c", DIREWOLF_CONF, "-t", "0", "-r", SAMPLE_RATE, "-D", "1", "-p", "-"]
+    return tuner, decoder
+
+
+def terminal_path(line: str):
+    """The pseudo-terminal Direwolf names in "Virtual KISS TNC is available on /dev/pts/3", or None."""
+    match = re.search(r"Virtual KISS TNC is available on (/dev/\S+)", line)
+    return match.group(1) if match else None
+
+
+def clear_status():
+    try:
+        os.remove(APRS_STATUS_PATH)
+    except OSError:
+        pass
+
+
+def stop(processes: list):
+    for process in processes:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+    for process in processes:
+        try:
+            process.wait(STOP_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+
+
+def main():
+    os.makedirs(RUN_DIR, exist_ok=True)
+    clear_status()
+
+    if read_config().get("APRS_DONGLE", "auto").strip().lower() == "none":
+        sleep_forever("APRS is switched off (APRS_DONGLE=none in /etc/airbear/airbear.conf)")
+    # the port is open while the dongle is awaited, as the other feeds' are
+    server = LineServer(PORT)
+    choice, dongles = wait_for_role_dongle("aprs")
+    if choice == "none":
+        sleep_forever("APRS is switched off (APRS_DONGLE=none in /etc/airbear/airbear.conf)")
+    device = device_spec(choice, dongles)
+
+    config = read_config()  # (setup may have changed it while this waited)
+    frequency = config.get("APRS_FREQUENCY", "").strip() or DEFAULTS["APRS_FREQUENCY"]
+    # A dongle 50 ppm off (atc-pi2's RTLADSB1) is 7 kHz off at 144 MHz, and hears no APRS at all without this.
+    ppm = correction_for("aprs", config, found=(choice, dongles))
+    log(f"Decoding APRS at {frequency} from dongle {device}" + (f", correcting {ppm} ppm" if ppm else "") +
+        f"; serving KISS on TCP port {PORT}")
+
+    watch = DongleWatch(choice, dongles)
+
+    tuner_command, decoder_command = commands(device, frequency, ppm)
+    tuner = subprocess.Popen(tuner_command, stdout=subprocess.PIPE)
+    decoder = subprocess.Popen(decoder_command, stdin=tuner.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    tuner.stdout.close()  # Direwolf's now; rtl_fm finds the pipe broken if Direwolf stops
+
+    # Direwolf's own output (each packet it decodes, with its audio level) goes to the journal as before, and names
+    # its terminal
+    found = []
+    named = threading.Event()
+
+    def echo():
+        for raw in decoder.stdout:
+            line = raw.decode("utf-8", "replace").rstrip("\n")
+            print(line, file=sys.stderr, flush=True)
+            path = terminal_path(line)
+            if path and not named.is_set():
+                found.append(path)
+                named.set()
+
+    threading.Thread(target=echo, daemon=True).start()
+    if not named.wait(TERMINAL_SECONDS):
+        log("Direwolf didn't open its KISS terminal")
+        stop([decoder, tuner])
+        sys.exit(1)
+    terminal = os.open(found[0], os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+
+    relay = Relay(server)
+    stopping = []
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: stopping.append(True))
+
+    # (the status file and the unplug check every five seconds by the monotonic clock: a Pi has no clock of its own, and
+    # when NTP set the receiver's clock back a day, both stopped until it had caught up again)
+    written = float("-inf")
+    failed = None
+    while not stopping:
+        try:
+            ready, _, _ = select.select([terminal], [], [], 1.0)
+        except InterruptedError:
+            continue
+        now, tick = time.time(), time.monotonic()
+        if ready:
+            try:
+                data = os.read(terminal, 4096)
+            except BlockingIOError:
+                data = None
+            except OSError as e:
+                failed = f"Direwolf's KISS terminal closed ({e.strerror})"
+                break
+            if data:
+                relay.feed(data, now)
+        if decoder.poll() is not None:
+            failed = f"Direwolf stopped (exit status {decoder.returncode})"
+            break
+        if tuner.poll() is not None:
+            failed = f"rtl_fm stopped (exit status {tuner.returncode})"
+            break
+        if tick - written >= STATUS_SECONDS:
+            written = tick
+            if not watch.present():
+                failed = f"Dongle {device} was unplugged"
+                break
+            try:
+                write_json(APRS_STATUS_PATH, relay.status(now))
+            except OSError:
+                pass
+
+    clear_status()
+    stop([decoder, tuner])
+    # (systemd stops rtl_fm and Direwolf along with this, so their going is no failure when it's stopping)
+    if failed and not stopping:
+        log(failed)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

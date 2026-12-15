@@ -1,0 +1,19 @@
+[Unit]
+Description=AirBear admin (managing the receiver's dongles from the app, TCP port 30100)
+PartOf=airbear.target
+After=network.target
+
+[Service]
+User=airbear
+ExecStart=/usr/lib/airbear/airbear-admin
+Restart=always
+RestartSec=5
+
+# It lists the dongles, listens with the decoders, writes serial numbers (rtl_eeprom) and resets a dongle's USB device,
+# all through /dev/bus/usb, which the plugdev group may write; anything that needs root it asks of airbear apply,
+# through /run/airbear/apply.json.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/airbear /var/lib/airbear

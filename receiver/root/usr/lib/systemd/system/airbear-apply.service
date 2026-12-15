@@ -1,0 +1,16 @@
+[Unit]
+Description=Apply what the AirBear app asked for, after checking it against a fixed list
+
+[Service]
+Type=oneshot
+# Reads /run/airbear/apply.json, checks every part of it, does it, writes /run/airbear/apply-result.json and removes
+# the request. It sets only the airbear.conf keys the app may change, and starts and stops only AirBear's radio
+# services. It clears saved radio settings in /var/lib/airbear before a restart.
+# Rebooting and powering off need ALLOW_SHUTDOWN=yes.
+ExecStart=/usr/bin/airbear apply
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/etc/airbear /run/airbear /var/lib/airbear

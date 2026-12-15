@@ -1,0 +1,16 @@
+[Unit]
+Description=AirBear ACARS decoder (aircraft messages, TCP port 15550)
+PartOf=airbear.target
+After=network.target airbear-datalink.service
+
+[Service]
+User=airbear
+ExecStart=/usr/lib/airbear/airbear-acars
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/airbear /var/lib/airbear

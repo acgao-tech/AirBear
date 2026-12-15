@@ -1,0 +1,2040 @@
+#!/usr/bin/python3
+#
+# Spectrum: one dongle's open window, for the app. airbear-pan (the only process that opens the device) writes SPAN
+# frames on stdout and takes JSON commands on stdin; this serves the picture on TCP port 4420 and, when a client asks,
+# the audio on 4421. Levels are dBFS. A tune, a zoom, a mode or a gain step does not restart the dongle.
+#
+# Digital modes run dsd-neo against pan's loopback rtl_tcp (127.0.0.1:4426), not a second open of the dongle. Its API
+# events are decode lines. An encrypted burst is one of those lines and is not played. No key flag is ever passed.
+# This does not parse DMR packets; that stays airbear-dmr's job. The ADPCM encoder is airbear-dmr's, with the block
+# length it grew: 160 samples at 8 kHz, 320 at 16 kHz, 960 at 48 kHz, five blocks a line.
+#
+# The clip guard is its own (a wide window is always full). auto starts at 29 dB, or at the gain this dongle settled
+# at if that was saved within the hour. It steps down 6 dB when 0.1% of samples were at the rails, and the gain that
+# clipped becomes a ceiling: for 10 minutes after the latest step down, auto climbs only to 3 dB under it. It steps up
+# 3 dB after 30 quiet seconds, never past 32 dB. The numbers are the GAIN_ constants; Docs/Spectrum.md section 4.6
+# has the live measurements behind them.
+#
+# For the tests, with no dongle (test/test-airbear-spectrum.py):
+#
+#   python3 airbear-spectrum --pan test/fake-pan.py --decoder test/fake-dsd-neo.py \
+#     --port 14420 --audio-port 14421 --run-dir /tmp/spectrum --dongle 0
+#
+import array
+import base64
+import collections
+import copy
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import queue
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(1, "/usr/lib/airbear")
+
+import airbear_receiver as receiver  # noqa: E402
+
+
+def _load_dmr():
+    """airbear-dmr, for its ADPCM encoder and the dsd-neo API client. The packet parser is not called."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "airbear-dmr")
+    loader = importlib.machinery.SourceFileLoader("airbear_dmr_for_spectrum", path)
+    spec = importlib.util.spec_from_loader("airbear_dmr_for_spectrum", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+_DMR = _load_dmr()
+AdpcmEncoder = _DMR.AdpcmEncoder
+_Api = _DMR.Api
+STOP_SECONDS = _DMR.STOP_SECONDS
+
+SPAN = 0x4E415053
+HEADER = struct.Struct("<IHHII")
+SPECTRUM_FRAME = struct.Struct("<qiihhhhqH")
+AUDIO_FRAME = struct.Struct("<IH")
+RATES = (1024000, 1536000, 1920000, 2048000, 2400000)
+FFT_BINS = 32768
+VIEW_MIN_BINS = 32
+CLIENT_BINS = 1200
+# dsd-neo BW48 decimates this centered stream to its 48 kHz DSP rate.
+DIGITAL_RATE = 1536000
+RUNTIME_KEYS = receiver.SPECTRUM_RUNTIME_KEYS
+CLIENTS = 8
+CLIENT_REQUESTS = _DMR.CLIENT_REQUESTS
+REALTIME_BACKLOG = 4
+CLIENT_UNSENT_BYTES = 16384
+LINE_BLOCKS = 5
+KEEP_BYTES = 32 * 1024 * 1024
+KEEP_MS = 10 * 60 * 1000
+TRACE_PER_SECOND = 20
+# (lo, hi, default bandwidth, default squelch, "noise" or "power")
+ANALOG = {
+    "wfm": (80_000, 250_000, 200_000, 30, "noise"),
+    "nfm": (4_000, 25_000, 12_500, 30, "noise"),
+    "am": (3_000, 16_000, 6_000, -50, "power"),
+    "usb": (500, 6_000, 2_700, -60, "power"),
+    "lsb": (500, 6_000, 2_700, -60, "power"),
+    "cw": (50, 1_500, 500, -60, "power"),
+}
+# flag, and the bandwidths that select one (NXDN's 6250 is NXDN48)
+DIGITAL = {
+    "dmr": ("-fs", {12_500: "-fs"}),
+    "dstar": ("-fd", {12_500: "-fd"}),
+    "ysf": ("-fy", {12_500: "-fy"}),
+    "p25": ("-f1", {12_500: "-f1"}),
+    "nxdn": ("-fn", {12_500: "-fn", 6_250: "-fi"}),
+    "m17": ("-fz", {12_500: "-fz"}),
+    "auto": ("-fa", {12_500: "-fa"}),
+}
+PROTOCOL = {"dmr": "DMR", "dstar": "D-STAR", "ysf": "YSF", "p25": "P25", "nxdn": "NXDN", "m17": "M17",
+            "auto": "digital"}
+PAN = "/usr/lib/airbear/airbear-pan"
+# The clip guard (Docs/Spectrum.md section 4.6, where the live FM measurements behind these are written down).
+GAIN_AUTO_START = 29                # dB, a fresh auto: as clear on FM as 32, where 8 was nearly deaf
+GAIN_AUTO_MAX = 32                  # dB, auto climbs no higher
+GAIN_STEP_DOWN = 6                  # dB, after a second with CLIP_STEP_DOWN of the samples at the rails
+GAIN_STEP_UP = 3                    # dB, after GAIN_QUIET_SECONDS of quiet
+GAIN_CEILING_MARGIN = 3             # dB: while a ceiling stands, auto climbs only this far under the gain that clipped
+GAIN_QUIET_SECONDS = 30             # quiet: the peak bin under QUIET_PEAK_DBFS and the clip under CLIP_QUIET
+GAIN_CEILING_SECONDS = 10 * 60      # a ceiling expires this long after the latest step down
+GAIN_MEMORY_SECONDS = 60 * 60       # a remembered gain saved longer ago than this is a fresh start
+CLIP_STEP_DOWN = 0.001              # 0.1% of the samples
+CLIP_QUIET = 0.0001                 # 0.01%
+QUIET_PEAK_DBFS = -20
+
+
+def decoder_command(decoder: str, flag: str, vfo: int, ppm: int, rtl_port: int, audio_port: int,
+                    api_port: int) -> list:
+    """dsd-neo against the loopback, not a dongle. Gain in the URL is 0: the clip guard owns the tuner. No key flag."""
+    start = [sys.executable, "-u", decoder] if decoder.endswith(".py") else [decoder]
+    source = f"rtltcp:127.0.0.1:{rtl_port}:{vfo}:0:{ppm}:48:0:2"
+    return start + [flag, "-i", source, "-o", f"udp:127.0.0.1:{audio_port}", "--frontend", "none", "-Z",
+                    "--api", str(api_port)]
+
+
+def stop_group(proc: subprocess.Popen | None):
+    """SIGTERM to the process group, then SIGKILL after STOP_SECONDS, the same wait airbear-dmr uses."""
+    if proc is None or proc.poll() is not None:
+        return
+    for sig, wait in ((signal.SIGTERM, STOP_SECONDS), (signal.SIGKILL, STOP_SECONDS)):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            return
+        try:
+            proc.wait(wait)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def whole_number(value, low: int, high: int):
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        return None
+    return value
+
+
+def finite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        converted = float(value)
+    except OverflowError:
+        return None
+    return converted if math.isfinite(converted) else None
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def split_stereo(data: bytes):
+    """dsd-neo's 8 kHz stereo datagram as (left, right). A lone slot is the same on both."""
+    size = len(data) // 4 * 4
+    if size < 4:
+        return [], []
+    samples = array.array("h")
+    samples.frombytes(data[:size])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return list(samples[0::2]), list(samples[1::2])
+
+
+class RateConverter:
+    """A streaming converter for the supported integer sample-rate ratios."""
+
+    def __init__(self, src: int, dst: int):
+        self.src, self.dst = src, dst
+        self.phase = 0
+        self.previous = None
+        self.history = []
+        self.taps = []
+        if src > dst:
+            step = src // dst
+            count = 32 * step + 1
+            middle = count // 2
+            cutoff = 0.45 / step
+            for index in range(count):
+                distance = index - middle
+                sinc = 2 * cutoff if distance == 0 else math.sin(2 * math.pi * cutoff * distance) / (math.pi * distance)
+                window = 0.42 - 0.5 * math.cos(2 * math.pi * index / (count - 1)) + \
+                         0.08 * math.cos(4 * math.pi * index / (count - 1))
+                self.taps.append(sinc * window)
+            scale = sum(self.taps)
+            self.taps = [value / scale for value in self.taps]
+            self.history = [0] * (count - 1)
+
+    def take(self, samples: list) -> list:
+        if self.src == self.dst or not samples:
+            return list(samples)
+        if self.src > self.dst:
+            step = self.src // self.dst
+            history = len(self.history)
+            joined = self.history + samples
+            out = []
+            for index in range(step - 1 - self.phase, len(samples), step):
+                end = history + index + 1
+                value = sum(sample * tap for sample, tap in zip(joined[end - len(self.taps):end], self.taps))
+                out.append(max(-32768, min(32767, round(value))))
+            self.history = joined[-history:]
+            self.phase = (self.phase + len(samples)) % step
+            return out
+        times = self.dst // self.src
+        out = []
+        for sample in samples:
+            previous = sample if self.previous is None else self.previous
+            out.extend(round(previous + (sample - previous) * index / times) for index in range(1, times + 1))
+            self.previous = sample
+        return out
+
+
+class AudioConverter:
+    """Mix channels before conversion; retain filter history between PCM chunks."""
+
+    def __init__(self, src: int, source_channels: int, dst: int, channels: int):
+        self.channels = channels
+        self.filters = [RateConverter(src, dst) for _ in range(min(source_channels, channels))]
+
+    def take(self, channels: list) -> list:
+        if self.channels == 1 and len(channels) > 1:
+            count = min(map(len, channels))
+            channels = [[sum(channel[index] for channel in channels) // len(channels) for index in range(count)]]
+        prepared = [converter.take(channel) for converter, channel in zip(self.filters, channels)]
+        if self.channels == 2 and len(prepared) == 1:
+            prepared = [prepared[0], prepared[0]]
+        return prepared
+
+
+def ident(row: dict, number: str, text: str) -> str:
+    """A source or target: a callsign when dsd-neo gave one, otherwise the id as text (D-STAR's is not a number)."""
+    name = row.get(text)
+    if isinstance(name, str) and name:
+        return name
+    value = row.get(number)
+    if value is None or value == "":
+        return ""
+    return str(value)
+
+
+class ClipGuard:
+    """Wide-window gain. A fixed number disables it. auto starts at GAIN_AUTO_START, or `remembered`, and never climbs
+    past GAIN_AUTO_MAX. `ceiling` is the gain that last clipped and `stepped_down` the tick of that step down: until
+    GAIN_CEILING_SECONDS after it, auto climbs only to GAIN_CEILING_MARGIN under the ceiling. A ceiling without its
+    step down's time has expired."""
+
+    def __init__(self, fixed: int | None, remembered: int | None = None, ceiling: int | None = None,
+                 stepped_down: float | None = None):
+        self.auto = fixed is None
+        self.ceiling = None
+        self.stepped_down = None
+        if fixed is None:
+            self.gain = GAIN_AUTO_START if remembered is None else max(0, min(GAIN_AUTO_MAX, int(remembered)))
+            if whole_number(ceiling, 0, 49) is not None and finite(stepped_down) is not None:
+                self.ceiling, self.stepped_down = ceiling, float(stepped_down)
+        else:
+            self.gain = max(0, min(49, int(fixed)))
+        self.clip = 0.0
+        self.peak = -120.0
+        self.recent_clip = 0.0
+        self.seen = False
+        self.last_check = None
+        self.quiet_since = None
+
+    def observe(self, clip: float | None = None, peak: float | None = None):
+        self.seen = True
+        if clip is not None:
+            self.clip = max(self.clip, float(clip))
+            self.recent_clip = float(clip)
+        if peak is not None:
+            self.peak = max(self.peak, float(peak))
+
+    def cap(self) -> int:
+        """The highest gain auto may climb to now: GAIN_AUTO_MAX, or under a standing ceiling by the margin."""
+        if self.ceiling is None:
+            return GAIN_AUTO_MAX
+        return min(GAIN_AUTO_MAX, self.ceiling - GAIN_CEILING_MARGIN)
+
+    def step(self, tick: float):
+        """The gain to apply, or None. At most once a second: down GAIN_STEP_DOWN at CLIP_STEP_DOWN, the gain that
+        clipped becoming the ceiling; up GAIN_STEP_UP after GAIN_QUIET_SECONDS of quiet, not past cap()."""
+        if not self.auto:
+            return None
+        if self.last_check is None:
+            self.last_check = tick
+            return None
+        if tick - self.last_check < 1:
+            return None
+        self.last_check = tick
+        if self.ceiling is not None and tick - self.stepped_down >= GAIN_CEILING_SECONDS:
+            self.ceiling = self.stepped_down = None
+        clip, peak, seen = self.clip, self.peak, self.seen
+        self.clip, self.peak, self.seen = 0.0, -120.0, False
+        if not seen:
+            self.quiet_since = None
+            return None
+        if clip >= CLIP_STEP_DOWN and self.gain > 0:
+            self.ceiling, self.stepped_down = self.gain, tick
+            self.gain = max(0, self.gain - GAIN_STEP_DOWN)
+            self.quiet_since = None
+            return self.gain
+        if not (peak < QUIET_PEAK_DBFS and clip < CLIP_QUIET):
+            self.quiet_since = None
+            return None
+        if self.quiet_since is None:
+            self.quiet_since = tick
+            return None
+        if tick - self.quiet_since < GAIN_QUIET_SECONDS:
+            return None
+        cap = self.cap()
+        if self.gain >= cap:
+            return None
+        self.gain = min(cap, self.gain + GAIN_STEP_UP)
+        self.quiet_since = tick
+        return self.gain
+
+
+class Ring:
+    """The demodulated source, in memory only: 10 minutes or 32 MB, whichever comes first."""
+
+    def __init__(self):
+        self.chunks = []  # (bytes, ms, rate, channels)
+        self.size = 0
+        self.ms = 0
+        self.rate = None
+        self.channels = None
+
+    def add(self, data: bytes, ms: int, rate: int, channels: int):
+        if data is None or self.rate not in (None, rate) or self.channels not in (None, channels):
+            self.chunks, self.size, self.ms = [], 0, 0
+        self.rate, self.channels = rate, channels
+        self.chunks.append((data, ms, rate, channels))
+        self.size += len(data)
+        self.ms += ms
+        while self.chunks and (self.size > KEEP_BYTES or self.ms > KEEP_MS):
+            old, ms, _, _ = self.chunks.pop(0)
+            self.size -= len(old)
+            self.ms -= ms
+
+
+class AudioOut:
+    """One listener's packet boundaries and counters; compressed blocks are shared."""
+
+    def __init__(self):
+        self.reset(0, 0)
+
+    def reset(self, rate: int, channels: int):
+        self.rate, self.channels = rate, channels
+        self.block = rate // 50
+        self.pending = []
+        self.seq = self.ms = 0
+        self.source = None
+        self.skip = False
+
+    def add(self, blocks: list):
+        if self.skip and blocks:
+            blocks = blocks[1:]
+            self.skip = False
+        self.pending.extend(blocks)
+
+    def take(self, final: bool = False) -> list:
+        lines = []
+        while len(self.pending) >= LINE_BLOCKS or (final and self.pending):
+            blocks, self.pending = self.pending[:LINE_BLOCKS], self.pending[LINE_BLOCKS:]
+            raw = b"".join(blocks)
+            ms = len(blocks) * 20
+            line = {"type": "audio", "seq": self.seq, "rate": self.rate, "channels": self.channels,
+                    "blockSamples": self.block, "data": b64(raw)}
+            self.seq += 1
+            self.ms += ms
+            lines.append((line, raw, ms))
+        return lines
+
+
+class SourceAudioOut:
+    """Encode each 20 ms block once; retain independent packet boundaries for recording."""
+
+    def __init__(self):
+        self.rate = self.channels = self.block = 0
+        self.encoders = []
+        self.pending = []
+        self.packets = AudioOut()
+
+    def reset(self, rate: int, channels: int):
+        self.rate, self.channels, self.block = rate, channels, rate // 50
+        self.encoders = [AdpcmEncoder(self.block) for _ in range(channels)]
+        self.pending = [[] for _ in range(channels)]
+        self.packets.reset(rate, channels)
+
+    def add(self, channels: list):
+        if not channels or not self.encoders:
+            return
+        count = max(map(len, channels))
+        for index, samples in enumerate(channels[:self.channels]):
+            self.pending[index].extend(list(samples) + [0] * (count - len(samples)))
+
+    def tail(self):
+        """A listener may stop mid-block without changing the shared encoder or PCM."""
+        if not any(self.pending):
+            return []
+        return [b"".join(copy.copy(encoder).block(samples + [0] * (self.block - len(samples)))
+                         for encoder, samples in zip(self.encoders, self.pending))]
+
+    def encode(self, final: bool = False) -> list:
+        blocks = []
+        while self.pending and len(self.pending[0]) >= self.block:
+            blocks.append(b"".join(encoder.block(samples[:self.block])
+                                   for encoder, samples in zip(self.encoders, self.pending)))
+            self.pending = [samples[self.block:] for samples in self.pending]
+        if final:
+            blocks.extend(self.tail())
+            self.pending = [[] for _ in self.pending]
+            for encoder in self.encoders:
+                encoder.reset()
+        self.packets.add(blocks)
+        return blocks
+
+    def take(self, final: bool = False) -> list:
+        """Return (line, raw ADPCM, milliseconds), including a padded final tail."""
+        self.encode(final)
+        return self.packets.take(final)
+
+
+class EventQueue(queue.Queue):
+    """Apply the DMR per-client credit policy without delaying hardware events."""
+
+    def put(self, item, block=True, timeout=None):
+        if item[0] in ("join", "op") and not item[1].queued():
+            return False
+        super().put(item, block, timeout)
+        return True
+
+    def get(self, block=True, timeout=None):
+        item = super().get(block, timeout)
+        if item[0] in ("join", "op"):
+            item[1].handled()
+        return item
+
+
+class Client:
+    def __init__(self, conn: socket.socket):
+        self.conn = conn
+        self.queue = collections.deque()
+        self.closed = False
+        self.ready = False
+        self.requests = 0
+        self.answers = 0
+        self.lock = threading.Lock()
+        self.kind = ""
+        self.on = False
+        self.rate = 16000
+        self.channels = 1
+        self.out = AudioOut()
+        self.recording = None
+        self.condition = threading.Condition(self.lock)
+        self.rf0 = 0
+        self.rf1 = 0
+        self.bins = 800
+        self.fps = 15
+        self.scope = False
+        self.seq = 0
+        self.sent_pan = None
+        self.next_frame = 0.0
+        self.next_scope = 0.0
+        threading.Thread(target=self._write, daemon=True).start()
+
+    def send(self, obj: dict, droppable: bool = False) -> bool:
+        """Keep recent frames and preserve the order of required control lines."""
+        data = self.encode(obj)
+        kind = obj.get("type")
+        with self.condition:
+            if self.closed:
+                return False
+            if droppable:
+                matching = [index for index, (_data, optional, type_) in enumerate(self.queue)
+                            if optional and type_ == kind]
+                if len(matching) >= REALTIME_BACKLOG:
+                    del self.queue[matching[0]]
+            if len(self.queue) < 256:
+                self.queue.append((data, droppable, kind))
+                self.answers += not droppable
+                self.condition.notify_all()
+                return True
+            if droppable:
+                return False
+        self.close()
+        return False
+
+    def queued(self) -> bool:
+        """Reserve one request credit; a closed client cannot add more work."""
+        with self.condition:
+            while not self.closed and self.requests + self.answers >= CLIENT_REQUESTS:
+                self.condition.wait()
+            if self.closed:
+                return False
+            self.requests += 1
+            return True
+
+    def handled(self):
+        with self.condition:
+            self.requests -= 1
+            self.condition.notify_all()
+
+    @property
+    def pending(self) -> bool:
+        with self.condition:
+            return self.requests > 0
+
+    @staticmethod
+    def encode(obj: dict) -> bytes:
+        return (json.dumps(obj, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+    def replay(self, lines):
+        """Keep one bounded snapshot. A new request cancels the preceding replay."""
+        with self.condition:
+            if not self.closed:
+                self.recording = iter(lines)
+                self.condition.notify_all()
+
+    def _next(self):
+        with self.condition:
+            while not self.closed:
+                if self.queue:
+                    data, droppable, _kind = self.queue.popleft()
+                    self.answers -= not droppable
+                    self.condition.notify_all()
+                    return data
+                if self.recording is not None:
+                    line = next(self.recording, None)
+                    if line is not None:
+                        return self.encode(line)
+                    self.recording = None
+                self.condition.wait()
+        return None
+
+    def _write(self):
+        try:
+            while True:
+                data = self._next()
+                if data is None:
+                    return
+                receiver.send_line(self.conn, data, _DMR.SEND_SECONDS)
+        except (OSError, ValueError, TypeError) as error:
+            if not self.closed:
+                receiver.log(f"Cannot write to spectrum client: {error}")
+        finally:
+            self.close()
+
+    def close(self):
+        with self.condition:
+            if self.closed:
+                return
+            self.closed = True
+            self.recording = None
+            self.condition.notify_all()
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.conn.close()
+        except OSError:
+            pass
+
+
+class Port:
+    def __init__(self, port: int, events: queue.Queue, prepare):
+        self.events = events
+        self.prepare = prepare
+        self.clients = []
+        self.lock = threading.Lock()
+        self.listener = receiver.tcp_listener(port)
+        threading.Thread(target=receiver.accept_connections, args=(self.listener, self._take), daemon=True).start()
+
+    def _take(self, conn: socket.socket, address):
+        receiver.keep_alive(conn)
+        _DMR.unsent_at_most(conn, CLIENT_UNSENT_BYTES)
+        with self.lock:
+            # Closed clients keep their place until the main loop drains their
+            # requests. Repeated disconnects cannot create an unlimited backlog.
+            self.clients = [client for client in self.clients if not client.closed or client.pending]
+            if len(self.clients) >= CLIENTS:
+                conn.close()
+                return
+            client = Client(conn)
+            self.clients.append(client)
+        # Registration precedes the greeting. The main loop takes the greeting
+        # and subsequent requests in order with all receiver state changes.
+        try:
+            if not self.events.put(("join", client, self.prepare)):
+                client.close()
+                return
+            threading.Thread(target=self._read, args=(client,), daemon=True).start()
+        except Exception:
+            client.close()
+            raise
+
+    def _read(self, client: Client):
+        try:
+            for raw in receiver.request_lines(client.conn, 16384):
+                if client.closed:
+                    return
+                try:
+                    message = json.loads(raw)
+                except (ValueError, RecursionError):
+                    message = None
+                if not isinstance(message, dict):
+                    message = {}
+                self.events.put(("op", client, message))
+        except OSError:
+            pass
+        except Exception as error:
+            receiver.log(f"Cannot read from spectrum client: {error!r}")
+        finally:
+            client.close()
+
+    def live(self) -> list:
+        with self.lock:
+            self.clients = [client for client in self.clients if not client.closed or client.pending]
+            return [client for client in self.clients if client.ready and not client.closed]
+
+    def close(self):
+        try:
+            self.listener.close()
+        except OSError:
+            pass
+        with self.lock:
+            clients = list(self.clients)
+        for client in clients:
+            client.close()
+
+
+class Pan:
+    """airbear-pan, or the tests' stand-in. stdout is SPAN frames; stderr is JSON; stdin is commands."""
+
+    def __init__(self, command: list, events: queue.Queue, env: dict, work: str):
+        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     cwd=work, env=env, start_new_session=True, bufsize=0)
+        self.events = events
+        threading.Thread(target=self._stdout, daemon=True).start()
+        threading.Thread(target=self._stderr, daemon=True).start()
+
+    def send(self, obj: dict):
+        try:
+            self.proc.stdin.write((json.dumps(obj, separators=(",", ":")) + "\n").encode())
+            self.proc.stdin.flush()
+        except (OSError, AttributeError):
+            pass
+
+    def _stdout(self):
+        stream, buf = self.proc.stdout, bytearray()
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                self.events.put(("pan-closed", None))
+                return
+            buf += chunk
+            while len(buf) >= HEADER.size:
+                magic, version, kind, _seq, nbytes = HEADER.unpack_from(buf)
+                if magic != SPAN or version != 1 or nbytes > 4_000_000:
+                    self.events.put(("pan-bad", None))
+                    return
+                if len(buf) < HEADER.size + nbytes:
+                    break
+                payload = bytes(buf[HEADER.size:HEADER.size + nbytes])
+                del buf[:HEADER.size + nbytes]
+                self.events.put(("frame", kind, payload))
+
+    def _stderr(self):
+        # Lines that are not JSON are librtlsdr's own ("r82xx_set_freq: failed=-6"). They go to the journal, at most
+        # TEXT_LINES a minute, because a tuner that refuses every write prints dozens per command.
+        window, shown, dropped = None, 0, 0
+        for raw in self.proc.stderr:
+            text = raw.decode("utf-8", "replace").strip()
+            if not text:
+                continue
+            try:
+                message = json.loads(text)
+            except ValueError:
+                tick = time.monotonic()
+                if window is None or tick - window >= 60:
+                    if dropped:
+                        receiver.log(f"airbear-pan: {dropped} more lines not shown")
+                    window, shown, dropped = tick, 0, 0
+                if shown < self.TEXT_LINES:
+                    shown += 1
+                    receiver.log(f"airbear-pan: {text[:240]}")
+                else:
+                    dropped += 1
+                continue
+            if isinstance(message, dict):
+                self.events.put(("stderr", message))
+        self.events.put(("pan-closed", None))
+
+    TEXT_LINES = 20
+
+
+def parse_spectrum(payload: bytes):
+    if len(payload) < SPECTRUM_FRAME.size:
+        return None
+    rf0, bin_hz, n, db0, db1, floor, peak, peak_hz, clip = SPECTRUM_FRAME.unpack_from(payload)
+    raw = payload[SPECTRUM_FRAME.size:]
+    if not 1 <= n <= 32768 or len(raw) != n or not 1 <= bin_hz <= max(RATES) or db1 <= db0:
+        return None
+    if not (db0 == -120 and db1 == 0):
+        span = (db1 - db0) or 1
+        scaled = bytearray(n)
+        for i, value in enumerate(raw):
+            db = db0 + span * value / 255
+            scaled[i] = max(0, min(255, int(round((db + 120) / 120 * 255))))
+        raw = bytes(scaled)
+    return {"rf0": rf0, "binHz": bin_hz, "n": n, "bins": raw, "floor": floor / 10, "peak": peak / 10,
+            "peakHz": peak_hz, "clip": clip / 10000}
+
+
+def parse_audio(payload: bytes):
+    if len(payload) < AUDIO_FRAME.size:
+        return None
+    rate, channels = AUDIO_FRAME.unpack_from(payload)
+    if rate not in (8000, 16000, 48000) or channels not in (1, 2):
+        return None
+    pcm = payload[AUDIO_FRAME.size:]
+    width = channels * 2
+    if not pcm or len(pcm) % width or len(pcm) > rate * width // 5:
+        return None
+    samples = array.array("h")
+    samples.frombytes(pcm)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if channels == 1:
+        return {"rate": rate, "channels": [[int(s) for s in samples]]}
+    return {"rate": rate, "channels": [list(samples[0::2]), list(samples[1::2])]}
+
+
+def slice_bins(frame: dict, rf0: int, rf1: int, bins: int):
+    """Keep complete source bins and retain the strongest signal in each output bin."""
+    source0 = frame["rf0"]
+    source_hz = frame["binHz"]
+    source1 = source0 + frame["n"] * source_hz
+    rf0, rf1 = max(rf0, source0), min(rf1, source1)
+    if bins <= 0 or rf1 <= rf0:
+        return rf0, source_hz, b""
+    first = (rf0 - source0 + source_hz - 1) // source_hz
+    last = (rf1 - source0) // source_hz
+    available = last - first
+    if available <= 0:
+        return rf0, source_hz, b""
+    stride = max(1, (available + bins - 1) // bins)
+    bin_hz = stride * source_hz
+    count = available // stride
+    rf0 = source0 + first * source_hz
+    if frame["n"] == count and source0 == rf0 and source_hz == bin_hz:
+        return rf0, bin_hz, frame["bins"]
+    out = bytearray(count)
+    raw = frame["bins"]
+    for index in range(count):
+        src = first + index * stride
+        out[index] = max(raw[src:src + stride])
+    return rf0, bin_hz, bytes(out)
+
+
+class Spectrum:
+    def __init__(self, args, config: dict):
+        chosen = settings(config)
+        self.configured = chosen
+        self.settings_path = os.path.join(os.path.dirname(args.gain_path), os.path.basename(receiver.SPECTRUM_SETTINGS_PATH))
+        self.center = chosen["center"]
+        self.rate = chosen["rate"]
+        self.mode = chosen["mode"]
+        self.vfo = chosen["vfo"]
+        self.bandwidth = chosen["bandwidth"]
+        self.deemph = chosen["deemph"]
+        self.ppm = 0
+        self.tuner = list(receiver.SPECTRUM_HZ)
+        self.version = receiver.package_version()
+        self.slot = 1
+        self.named_slot = None
+        self.squelch = 30
+        self.squelch_open = False
+        self.stereo = False
+        self.digital = False
+        self.flag = None
+        self.lo = 0
+        self.deemph_now = None
+        self.encrypted = {}
+        self.slot_state = {}
+        self.events = EventQueue()
+        self.guard = ClipGuard(chosen["gain"])
+        self.ring = Ring()
+        self.recorder = SourceAudioOut()
+        self.converters = {}
+        self.outputs = {}
+        self.source_format = None
+        self.frame = None
+        self.view_cmd = None
+        self.dirty = False
+        self.wrote = 0.0
+        self.last_settings_warning = None
+        self.last_status = 0.0
+        self.last_report = 0.0
+        self.last_pcm = 0.0
+        self.last_frame = 0.0
+        self.booted = time.monotonic()
+        self.started = time.time()
+        self.stall = args.stall_seconds
+        self.rtl_port = args.rtl_port
+        self.api_port = args.api_port
+        self.dsd_audio = args.dsd_audio_port
+        self.decoder = args.decoder
+        self.gain_path = args.gain_path
+        self.dongle_key = "spectrum"
+        self.dec = None
+        self.dec_gen = 0
+        self.dec_flag = None
+        self.dec_vfo = None
+        self.hold_decoder = 0.0
+        self.api_up = False
+        self.api = None
+        self.rds = None
+        self.traces = []
+        self.pending_demod = None
+        self.last_demod = 0.0
+        self.pan = None
+        self.udp = None
+        self.udp_thread = None
+        self.udp_stopped = None
+        self.env = None
+        self.work = None
+        self.picture = None
+        self.audio = None
+        self._sanitize()
+        self.load_runtime_settings()
+
+    def configure(self, config: dict):
+        """Reload administrator settings before restoring compatible runtime state."""
+        self.configured = settings(config)
+        self._apply_settings(self.configured)
+        self.load_runtime_settings()
+
+    def _apply_settings(self, chosen: dict):
+        self.center, self.rate = chosen["center"], chosen["rate"]
+        self.mode, self.vfo = chosen["mode"], chosen["vfo"]
+        self.bandwidth, self.deemph = chosen["bandwidth"], chosen["deemph"]
+        self.guard = ClipGuard(chosen["gain"])
+        self._sanitize()
+
+    def load_runtime_settings(self):
+        """An administrator change invalidates the complete saved instrument state."""
+        try:
+            with open(self.settings_path) as source:
+                text = source.read(16_385)
+            if len(text) > 16_384:
+                return
+            saved = json.loads(text)
+        except (OSError, ValueError, RecursionError):
+            return
+        if not isinstance(saved, dict) or type(saved.get("schema")) is not int or saved["schema"] != 1:
+            return
+        if saved.get("configured") != self.configured:
+            return
+        values = saved.get("values")
+        if not isinstance(values, dict) or set(values) != set(RUNTIME_KEYS):
+            return
+        if any(not isinstance(value, str) or receiver.setting_problem(key, value)
+               for key, value in values.items()):
+            return
+        self._apply_settings(settings(values))
+
+    def _sanitize(self):
+        if self.mode in DIGITAL:
+            _flag, widths = DIGITAL[self.mode]
+            if self.bandwidth not in widths:
+                self.bandwidth = 12_500 if 12_500 in widths else next(iter(widths))
+            self.flag = widths[self.bandwidth]
+            self.digital = True
+            self.rate = DIGITAL_RATE
+            self.lo = 0
+            self.center = self.vfo
+            self.squelch = 0
+            self.deemph_now = None
+        elif self.mode in ANALOG:
+            low, high, default, squelch, _kind = ANALOG[self.mode]
+            if not low <= self.bandwidth <= high:
+                self.bandwidth = default
+            self.squelch = squelch
+            self.digital = False
+            self.flag = None
+            self.lo = 0
+            self.deemph_now = self.deemph if self.mode == "wfm" else 750 if self.mode == "nfm" else None
+            half = self.rate // 2
+            if not self.center - half <= self.vfo <= self.center + half:
+                self.vfo = self.center
+            self.fit_passband()
+        else:
+            self.mode = "off"
+            self.digital = False
+            self.flag = None
+            self.lo = 0
+            self.deemph_now = None
+
+    def line(self, kind: str, now: float, **fields) -> dict:
+        return {"type": kind, "received": receiver.receiver_time(now), **fields}
+
+    def hello(self, now: float) -> dict:
+        return self.line("hello", now, feed="spectrum", version=self.version, center=self.center, rate=self.rate,
+                         gain="auto" if self.guard.auto else self.guard.gain, gainNow=self.guard.gain, ppm=self.ppm,
+                         lo=self.lo, range=list(self.tuner), rates=[DIGITAL_RATE] if self.digital else list(RATES),
+                         direct=False, mode=self.mode,
+                         vfo=self.vfo, bandwidth=self.bandwidth)
+
+    def audio_hello(self, rate: int, channels: int, now: float) -> dict:
+        samples = max(2, rate // 50)
+        if samples % 2:
+            samples -= 1
+        return self.line("hello", now, feed="spectrumaudio", version=self.version, codec="ima-adpcm", rate=rate,
+                         channels=channels, blockSamples=samples, blockBytes=4 + samples // 2, blocksPerLine=LINE_BLOCKS)
+
+    def demod_line(self, now: float) -> dict:
+        slot = self.playing_slot()
+        encrypted = bool(slot is not None and self.encrypted.get(slot))
+        named = self.named_slot if self.mode == "dmr" else None
+        return self.line("demod", now, mode=self.mode, vfo=self.vfo, bandwidth=self.bandwidth, squelch=self.squelch,
+                         open=self.squelch_open, stereo=bool(self.stereo) if self.mode == "wfm" else False,
+                         deemphUs=self.deemph_now, slot=named, encrypted=encrypted)
+
+    def feed_status(self, now: float) -> dict:
+        running = self.dec is not None and self.dec.poll() is None
+        return self.line("status", now, center=self.center, rate=self.rate,
+                         gain="auto" if self.guard.auto else self.guard.gain, gainNow=self.guard.gain, ppm=self.ppm,
+                         clip=round(self.guard.recent_clip, 4), clients=len(self.picture.live()) if self.picture else 0,
+                         audioClients=sum(1 for c in (self.audio.live() if self.audio else []) if c.on),
+                         keptMs=self.ring.ms, decoder="dsd-neo" if running else None)
+
+    def status_file(self, now: float) -> dict:
+        running = self.dec is not None and self.dec.poll() is None
+        return {"started": int(self.started), "time": int(now),
+                "clients": len(self.picture.live()) if self.picture else 0,
+                "audioClients": sum(1 for c in (self.audio.live() if self.audio else []) if c.on),
+                "center": self.center, "rate": self.rate, "gain": "auto" if self.guard.auto else self.guard.gain,
+                "gainNow": self.guard.gain, "ppm": self.ppm, "mode": self.mode, "vfo": self.vfo,
+                "open": self.squelch_open, "clip": round(self.guard.recent_clip, 4),
+                "decoder": "dsd-neo" if running else None}
+
+    def tell(self, obj: dict):
+        for client in self.picture.live():
+            client.send(obj)
+
+    def reject(self, client: Client, op, text: str):
+        client.send({"type": "error", "op": op if isinstance(op, str) else None, "error": text})
+
+    def whole(self) -> tuple:
+        half = self.rate // 2
+        return self.center - half, self.center + half
+
+    def prepare_picture(self, client: Client):
+        client.kind = "picture"
+        client.rf0, client.rf1 = self.whole()
+        client.bins, client.fps = 800, 15
+        now = time.time()
+        client.send(self.hello(now))
+        client.send(self.demod_line(now))
+        if self.mode == "wfm" and self.rds is not None:
+            client.send(self.line("rds", now, **self.rds))
+
+    def prepare_audio(self, client: Client):
+        client.kind = "audio"
+
+    def playing_slot(self):
+        active = [slot for slot, state in self.slot_state.items() if state == 2]
+        if len(active) == 1:
+            return active[0]
+        if self.slot in active:
+            return self.slot
+        if active:
+            return sorted(active)[0]
+        return None
+
+    def drop_digital(self) -> bool:
+        slot = self.playing_slot()
+        if slot is None:
+            return any(self.encrypted.values())
+        return bool(self.encrypted.get(slot))
+
+    def desired_view(self) -> tuple:
+        window0, window1 = self.whole()
+        clients = self.picture.live() if self.picture else []
+        views = [(max(window0, c.rf0), min(window1, c.rf1), c.bins, c.fps) for c in clients]
+        views = [view for view in views if view[0] < view[1]]
+        if not views:
+            return window0, window1, 800, 15
+        rf0 = min(view[0] for view in views)
+        rf1 = max(view[1] for view in views)
+        fps = max(view[3] for view in views)
+        finest = min((view[1] - view[0]) / view[2] for view in views)
+        bins = math.ceil(max(1, rf1 - rf0) / finest) if finest else 800
+        return rf0, rf1, max(64, min(FFT_BINS, bins)), fps
+
+    def push_view(self):
+        if self.pan is None:
+            return
+        rf0, rf1, bins, fps = self.desired_view()
+        cmd = {"cmd": "view", "rf0": int(rf0), "rf1": int(rf1), "bins": int(bins), "fps": int(fps)}
+        if cmd != self.view_cmd:
+            self.view_cmd = cmd
+            self.pan.send(cmd)
+
+    def push_tune(self):
+        if self.pan is not None:
+            self.pan.send({"cmd": "tune", "center": self.center, "lo": self.lo})
+
+    def push_demod(self):
+        if self.pan is None:
+            return
+        if self.digital or self.mode == "off":
+            self.pan.send({"cmd": "demod", "mode": "off"})
+            return
+        cmd = {"cmd": "demod", "mode": self.mode, "vfo": self.vfo, "bandwidth": self.bandwidth,
+               "squelch": self.squelch}
+        if self.deemph_now:
+            cmd["deemphUs"] = self.deemph_now
+        self.pan.send(cmd)
+
+    def mark(self):
+        self.dirty = True
+
+    def flush_settings(self, tick: float, force: bool = False):
+        if not self.dirty or (not force and tick - self.wrote < 1):
+            return
+        values = {"SPECTRUM_CENTER": receiver.spectrum_hz_text(self.center),
+                  "SPECTRUM_VFO": receiver.spectrum_hz_text(self.vfo),
+                  "SPECTRUM_RATE": receiver.spectrum_rate_text(self.rate) or "2.048M",
+                  "SPECTRUM_GAIN": "auto" if self.guard.auto else str(self.guard.gain),
+                  "SPECTRUM_MODE": self.mode, "SPECTRUM_BANDWIDTH": str(int(self.bandwidth))}
+        values["SPECTRUM_DEEMPH"] = str(self.deemph)
+        # Count attempts as well as successful writes, so a failed disk does not
+        # turn each housekeeping step into another write and log message.
+        self.wrote = tick
+        try:
+            receiver.write_json(self.settings_path, {"schema": 1, "configured": self.configured, "values": values})
+        except OSError as error:
+            if self.last_settings_warning is None or tick - self.last_settings_warning >= 60:
+                receiver.log(f"Cannot save spectrum settings: {error}. Will retry.")
+                self.last_settings_warning = tick
+            return
+        self.dirty = False
+        self.last_settings_warning = None
+
+    def save_gain(self):
+        """This dongle's entry in spectrum.json: the gain and `time`, when it was saved (wall clock, whole seconds);
+        while a ceiling stands, also the ceiling and `steppedDown`, the wall-clock time of the step down that set it.
+        The guard keeps that step down on the monotonic clock, so it is carried across by its age."""
+        value = receiver.read_json(self.gain_path)
+        value = value if isinstance(value, dict) else {}
+        now = time.time()
+        entry = {"gain": self.guard.gain, "time": int(now)}
+        if self.guard.ceiling is not None and self.guard.stepped_down is not None:
+            entry["ceiling"] = self.guard.ceiling
+            entry["steppedDown"] = int(now - max(0.0, time.monotonic() - self.guard.stepped_down))
+        value[self.dongle_key] = entry
+        try:
+            os.makedirs(os.path.dirname(self.gain_path), exist_ok=True)
+            receiver.write_json(self.gain_path, value)
+        except OSError:
+            pass
+
+    def load_gain(self):
+        """auto resumes this dongle's saved gain only if it was saved within GAIN_MEMORY_SECONDS (an entry without a
+        usable `time` is a fresh start), and its ceiling only while the step down is under GAIN_CEILING_SECONDS old.
+        An entry from before `steppedDown` was written keeps its gain and loses its ceiling."""
+        if not self.guard.auto:
+            return
+        value = receiver.read_json(self.gain_path) if self.gain_path else None
+        entry = value.get(self.dongle_key) if isinstance(value, dict) else None
+        if not isinstance(entry, dict):
+            return
+        now = time.time()
+        saved = finite(entry.get("time"))
+        remembered = whole_number(entry.get("gain"), 0, 49)
+        if saved is None or not 0 <= now - saved <= GAIN_MEMORY_SECONDS or remembered is None:
+            return
+        ceiling, stepped_down = whole_number(entry.get("ceiling"), 0, 49), finite(entry.get("steppedDown"))
+        if ceiling is None or stepped_down is None or not 0 <= now - stepped_down < GAIN_CEILING_SECONDS:
+            ceiling, stepped_down = None, None
+        else:
+            stepped_down = time.monotonic() - (now - stepped_down)
+        self.guard = ClipGuard(None, remembered, ceiling, stepped_down)
+
+    def reset_channel(self, now: float):
+        """End the previous channel before accepting samples or metadata for another."""
+        self.finish_source_audio(now)
+        self.squelch_open = False
+        self.stereo = False
+        self.encrypted.clear()
+        self.slot_state.clear()
+        self.named_slot = None
+        self.last_pcm = 0.0
+        self.rds = None
+        self.traces.clear()
+        self.source_format = None
+        self.recorder = SourceAudioOut()
+        self.ring = Ring()
+        self.frame = None
+
+    def passband(self):
+        if self.mode == "usb":
+            return self.vfo, self.vfo + self.bandwidth
+        if self.mode == "lsb":
+            return self.vfo - self.bandwidth, self.vfo
+        half = self.bandwidth // 2
+        return self.vfo - half, self.vfo + self.bandwidth - half
+
+    def fit_passband(self):
+        """Preserve the station and move capture when its complete filter no longer fits."""
+        low, high = self.whole()
+        start, end = self.passband()
+        if self.mode != "off" and (start < low or end > high):
+            self.center = min(self.tuner[1], max(self.tuner[0], (start + end) // 2))
+
+    def _tuned(self, now: float) -> bool:
+        self.push_tune()
+        if self.digital:
+            self.ensure_decoder()
+        else:
+            self.push_demod()
+        self.push_view()
+        self.mark()
+        self.tell(self.hello(now))
+        self.tell(self.demod_line(now))
+        return True
+
+    def move_center(self, center, now: float) -> bool:
+        if whole_number(center, self.tuner[0], self.tuner[1]) is None:
+            return False
+        previous = self.center
+        if center != previous:
+            self.reset_channel(now)
+        if self.digital:
+            self.vfo = center
+            self.center = center
+            self.lo = 0
+            for client in self.picture.live():
+                client.rf0 += center - previous
+                client.rf1 += center - previous
+        else:
+            offset = self.vfo - previous
+            self.center = center
+            vfo = min(self.tuner[1], max(self.tuner[0], center + offset))
+            low, high = self.whole()
+            self.vfo = vfo if low <= vfo <= high else center
+            self.fit_passband()
+            self.lo = 0
+            delta = self.center - previous
+            for client in self.picture.live():
+                client.rf0 += delta
+                client.rf1 += delta
+        return self._tuned(now)
+
+    def apply_rate(self, rate, now: float) -> bool:
+        if isinstance(rate, bool) or not isinstance(rate, int) or rate not in ([DIGITAL_RATE] if self.digital else RATES):
+            return False
+        if rate != self.rate:
+            self.reset_channel(now)
+        self.rate = rate
+        self.lo = 0
+        self.fit_passband()
+        if self.pan is not None:
+            self.pan.send({"cmd": "rate", "rate": rate})
+        rf0, rf1 = self.whole()
+        for client in self.picture.live():
+            client.rf0, client.rf1, client.bins, client.fps = rf0, rf1, 800, 15
+        self.view_cmd = None
+        self.push_tune()
+        self.push_demod()
+        self.push_view()
+        self.mark()
+        self.tell(self.hello(now))
+        self.tell(self.demod_line(now))
+        return True
+
+    def apply_gain(self, gain, now: float) -> bool:
+        """An "auto" from the app is a fresh start at GAIN_AUTO_START, with no ceiling, whatever was remembered."""
+        if gain == "auto":
+            self.guard = ClipGuard(None)
+        elif isinstance(gain, int) and not isinstance(gain, bool) and 0 <= gain <= 49:
+            self.guard = ClipGuard(gain)
+        else:
+            return False
+        self._gain_applied(now)
+        return True
+
+    def _gain_applied(self, now: float):
+        if self.pan is not None:
+            self.pan.send({"cmd": "gain", "gain": self.guard.gain})
+        self.save_gain()
+        self.mark()
+        hello, status = self.hello(now), self.feed_status(now)
+        self.tell(hello)
+        self.tell(status)
+
+    def apply_view(self, client: Client, message: dict) -> bool:
+        rf0, rf1, bins, fps = message.get("rf0"), message.get("rf1"), message.get("bins"), message.get("fps")
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in (rf0, rf1, bins, fps)):
+            return False
+        if not 0 <= rf0 < rf1 <= 0xFFFFFFFF or not 64 <= bins <= CLIENT_BINS or not 1 <= fps <= 25:
+            return False
+        window0, window1 = self.whole()
+        rf0, rf1 = max(rf0, window0), min(rf1, window1)
+        minimum = ((self.rate + FFT_BINS - 1) // FFT_BINS) * VIEW_MIN_BINS
+        if rf1 - rf0 < minimum:
+            return False
+        client.rf0, client.rf1, client.bins, client.fps = rf0, rf1, bins, fps
+        client.next_frame = 0
+        self.push_view()
+        return True
+
+    def apply_demod(self, message: dict, now: float) -> bool:
+        mode = message.get("mode")
+        if not isinstance(mode, str):
+            return False
+        if mode == "off":
+            # Off can restore a parked channel without enabling its demodulator.
+            # Check every supplied value before changing any of the saved controls.
+            values = {"vfo": self.vfo, "bandwidth": self.bandwidth, "squelch": self.squelch}
+            low, high = self.whole()
+            bounds = {"vfo": (max(low, self.tuner[0]), min(high, self.tuner[1])),
+                      "bandwidth": (50, 250_000), "squelch": (-120, 100)}
+            for key, (low, high) in bounds.items():
+                if key in message:
+                    value = whole_number(message[key], low, high)
+                    if value is None:
+                        return False
+                    values[key] = value
+            self._set_off(now, values)
+            return True
+        if mode not in ANALOG and mode not in DIGITAL:
+            return False
+        vfo = message.get("vfo", self.vfo)
+        if whole_number(vfo, self.tuner[0], self.tuner[1]) is None:
+            return False
+        if mode in DIGITAL:
+            _flag, widths = DIGITAL[mode]
+            bandwidth = message.get("bandwidth", 12_500 if 12_500 in widths else next(iter(widths)))
+            if isinstance(bandwidth, bool) or not isinstance(bandwidth, int) or bandwidth not in widths:
+                return False
+            if (mode, vfo, bandwidth) != (self.mode, self.vfo, self.bandwidth):
+                self.reset_channel(now)
+            self.mode, self.flag, self.vfo, self.bandwidth = mode, widths[bandwidth], vfo, bandwidth
+            self.digital = True
+            if self.rate != DIGITAL_RATE:
+                self.rate = DIGITAL_RATE
+                if self.pan is not None:
+                    self.pan.send({"cmd": "rate", "rate": self.rate})
+            self.center, self.lo = vfo, 0
+            self.squelch, self.deemph_now = 0, None
+            self.squelch_open = False
+            for client in self.picture.live():
+                client.rf0, client.rf1 = self.whole()
+            if self.pan is not None:
+                self.pan.send({"cmd": "rtl_tcp", "on": True, "port": self.rtl_port})
+            self.push_tune()
+            self.push_demod()
+            self.push_view()
+            self.ensure_decoder()
+        else:
+            low, high, default, squelch, kind = ANALOG[mode]
+            bandwidth = message.get("bandwidth", default)
+            if isinstance(bandwidth, bool) or not isinstance(bandwidth, int) or not low <= bandwidth <= high:
+                return False
+            squelch_value = message.get("squelch", squelch)
+            squelch_value = finite(squelch_value)
+            if squelch_value is None or (kind == "noise" and not 0 <= squelch_value <= 100) or \
+                    (kind == "power" and not -120 <= squelch_value <= 0):
+                return False
+            if mode == "wfm":
+                deemph = message.get("deemphUs", self.deemph)
+                if deemph not in (50, 75):
+                    return False
+                self.deemph = deemph
+                self.deemph_now = deemph
+            elif mode == "nfm":
+                self.deemph_now = 750
+            else:
+                self.deemph_now = None
+            was_digital = self.digital
+            if (mode, vfo, bandwidth) != (self.mode, self.vfo, self.bandwidth):
+                self.reset_channel(now)
+            self.mode, self.digital, self.flag = mode, False, None
+            self.vfo, self.bandwidth, self.squelch = vfo, bandwidth, squelch_value
+            self.lo = 0
+            previous_center = self.center
+            self.fit_passband()
+            if self.center != previous_center:
+                for client in self.picture.live():
+                    client.rf0, client.rf1 = self.whole()
+            if was_digital:
+                self.stop_decoder()
+                if self.pan is not None:
+                    self.pan.send({"cmd": "rtl_tcp", "on": False})
+                self.encrypted.clear()
+                self.slot_state.clear()
+                self.named_slot = None
+            self.push_tune()
+            self.push_demod()
+            self.push_view()
+        self.mark()
+        self.tell(self.hello(now))
+        self.tell(self.demod_line(now))
+        return True
+
+    def _set_off(self, now: float, parked: dict | None = None):
+        was = self.digital
+        self.reset_channel(now)
+        if parked is not None:
+            self.vfo, self.bandwidth, self.squelch = parked["vfo"], parked["bandwidth"], parked["squelch"]
+        self.mode, self.digital, self.flag = "off", False, None
+        self.lo = 0
+        self.squelch_open = False
+        if was:
+            self.stop_decoder()
+            if self.pan is not None:
+                self.pan.send({"cmd": "rtl_tcp", "on": False})
+        self.push_tune()
+        self.push_demod()
+        self.mark()
+        self.tell(self.hello(now))
+        self.tell(self.demod_line(now))
+
+    def ensure_decoder(self):
+        if self.dec is not None and self.dec.poll() is None and self.dec_flag == self.flag and \
+                self.dec_vfo == self.vfo:
+            return
+        self.start_decoder()
+
+    def start_decoder(self):
+        self.stop_decoder()
+        if not self.flag:
+            return
+        self.open_udp(self.dsd_audio, self.dec_gen)
+        if self.udp is None:
+            self.hold_decoder = time.monotonic() + 1
+            return
+        command = decoder_command(os.path.abspath(self.decoder), self.flag, self.vfo, self.ppm, self.rtl_port,
+                                  self.dsd_audio, self.api_port)
+        # Pan supplies centered IQ. Disable dsd-neo's software fs/4 shift.
+        decoder_env = {**(self.env or os.environ), "DSD_NEO_RTL_OFFSET_TUNING": "1"}
+        proc = subprocess.Popen(command, cwd=self.work, env=decoder_env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+        self.dec, self.dec_flag, self.dec_vfo = proc, self.flag, self.vfo
+        gen = self.dec_gen
+        threading.Thread(target=self._trace, args=(proc, gen), daemon=True).start()
+        self.ensure_api()
+
+    def stop_decoder(self):
+        proc, self.dec = self.dec, None
+        self.dec_gen += 1
+        self.dec_flag = self.dec_vfo = None
+        if self.api is not None:
+            self.api.close()
+            self.api = None
+        self.api_up = False
+        stop_group(proc)
+        self.close_udp()
+        self.reset_channel(time.time())
+
+    def ensure_api(self):
+        if self.api_up or not self.digital or self.dec is None:
+            return
+        self.api_up = True
+        gen = self.dec_gen
+        self.api = _Api(self.api_port, lambda kind, value: self.events.put((kind, value, gen)))
+        self.api.start()
+
+    def _trace(self, proc: subprocess.Popen, gen: int):
+        try:
+            for raw in proc.stderr:
+                self.events.put(("trace", raw.decode("utf-8", "replace").rstrip("\r\n"), gen))
+        except OSError:
+            pass
+        self.events.put(("decoder-exit", proc, gen))
+
+    def on_trace(self, text: str, now: float, tick: float):
+        text = "".join(ch for ch in text if ch == "\t" or ord(ch) >= 32).strip()[:240]
+        if not text:
+            return
+        self.traces = [t for t in self.traces if tick - t < 1]
+        if len(self.traces) >= TRACE_PER_SECOND:
+            return
+        self.traces.append(tick)
+        self.tell(self.line("trace", now, text=text))
+
+    def on_api(self, message: dict, now: float):
+        kind = message.get("type")
+        if kind == "call" and isinstance(message.get("slots"), list):
+            seen = set()
+            for entry in message["slots"]:
+                if not isinstance(entry, dict) or not isinstance(entry.get("slot"), int):
+                    continue
+                slot = entry["slot"] + 1
+                seen.add(slot)
+                state = entry.get("state")
+                self.slot_state[slot] = state
+                if state == 2:
+                    self.encrypted[slot] = bool(entry.get("enc"))
+                    if self.mode == "dmr":
+                        self.named_slot = slot
+                    if entry.get("enc"):
+                        self._discard_audio()
+            for slot in list(self.slot_state):
+                if slot not in seen:
+                    self.slot_state[slot] = 1
+            self.tell(self.demod_line(now))
+            return
+        if kind != "event" or not isinstance(message.get("row"), dict):
+            return
+        row = message["row"]
+        if isinstance(row.get("slot"), int):
+            slot = row["slot"] + 1
+            if row.get("enc"):
+                self.encrypted[slot] = True
+                self._discard_audio()
+            if self.mode == "dmr":
+                self.named_slot = slot
+        if message.get("update"):
+            self.tell(self.demod_line(now))
+            return
+        category = row.get("category")
+        event = {2: "voice", 3: "data", 0: "idle", 1: "idle"}.get(category, "other")
+        summary = row.get("event") if isinstance(row.get("event"), str) else ""
+        summary = re.sub(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2} ", "", summary).strip()[:400]
+        gi = row.get("gi")
+        fields = {"protocol": PROTOCOL.get(self.mode, str(self.mode).upper()), "event": event,
+                  "source": ident(row, "source_id", "src_str"), "target": ident(row, "target_id", "tgt_str"),
+                  "group": True if gi == 0 else False if gi == 1 else None,
+                  "slot": row["slot"] + 1 if isinstance(row.get("slot"), int) else None,
+                  "encrypted": bool(row.get("enc")), "summary": summary}
+        payload = row.get("payload") if isinstance(row.get("payload"), str) else row.get("hex")
+        if isinstance(payload, str) and payload:
+            hex_text = "".join(ch for ch in payload if ch in "0123456789abcdefABCDEF").upper()
+            if len(hex_text) > 1024:
+                fields["hex"] = hex_text[:1024]
+                fields["hexTruncated"] = True
+            elif hex_text:
+                fields["hex"] = hex_text
+        self.tell(self.line("decode", now, **fields))
+        self.tell(self.demod_line(now))
+
+    def _discard_audio(self):
+        self.recorder.pending = [[] for _ in self.recorder.pending]
+        self.recorder.packets.pending.clear()
+        for encoder in self.recorder.encoders:
+            encoder.reset()
+        self.converters.clear()
+        self.outputs.clear()
+        for client in self.audio.live() if self.audio else []:
+            client.out.pending.clear()
+            client.out.source = None
+
+    def on_rtl(self, message: dict, now: float):
+        hz = message.get("hz")
+        if message.get("cmd") != "set_freq" or isinstance(hz, bool) or not isinstance(hz, int):
+            return
+        if hz == self.vfo:
+            return
+        if abs(hz - self.vfo) > 100_000:
+            receiver.log(f"ignored a decoder tune to {hz} Hz, more than 100 kHz from the VFO")
+            return
+        self.vfo = hz
+        if self.digital:
+            previous = self.center
+            self.center = hz
+            for client in self.picture.live():
+                client.rf0 += hz - previous
+                client.rf1 += hz - previous
+        self.push_tune()
+        self.mark()
+        self.tell(self.hello(now))
+        self.tell(self.demod_line(now))
+
+    def pump_spectrum(self, now: float, tick: float):
+        if not self.frame:
+            return
+        for client in self.picture.live():
+            if tick < client.next_frame:
+                continue
+            if client.sent_pan == self.frame.get("id"):
+                continue
+            client.sent_pan = self.frame.get("id")
+            client.next_frame = tick + 1 / max(1, client.fps)
+            rf0, bin_hz, bins = slice_bins(self.frame, client.rf0, client.rf1, client.bins)
+            if not bins:
+                continue
+            client.seq += 1
+            client.send(self.line("spectrum", now, seq=client.seq, center=self.center, rf0=rf0, binHz=bin_hz,
+                                  n=len(bins), db0=-120, db1=0, floor=round(self.frame["floor"], 1),
+                                  peak=round(self.frame["peak"], 1), peakHz=self.frame["peakHz"],
+                                  clip=round(self.frame["clip"], 4), bins=b64(bins)), droppable=True)
+
+    def on_scope(self, payload: bytes, now: float, tick: float):
+        if self.mode == "off":
+            return
+        if len(payload) < 2:
+            return
+        n = int.from_bytes(payload[:2], "little")
+        if not 1 <= n <= 256 or len(payload) != 2 + n * 2:
+            return
+        raw = payload[2:]
+        if len(raw) != n * 2:
+            return
+        for client in self.picture.live():
+            if not client.scope or tick < client.next_scope:
+                continue
+            client.next_scope = tick + 0.1
+            client.send(self.line("scope", now, vfo=self.vfo, n=n, samples=b64(raw)), droppable=True)
+
+    def on_rds(self, payload: bytes, now: float):
+        if self.mode != "wfm":
+            return
+        try:
+            obj = json.loads(payload.rstrip(b"\0").decode("utf-8"))
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(obj, dict) or obj.get("vfo") != self.vfo:
+            return
+        stereo_changed = "stereo" in obj and self.stereo != bool(obj["stereo"])
+        if "stereo" in obj:
+            self.stereo = bool(obj["stereo"])
+        fields = {key: obj[key] for key in ("pi", "pty", "ps", "rt", "stereo") if key in obj}
+        self.rds = fields
+        self.tell(self.line("rds", now, **fields))
+        if stereo_changed:
+            self.tell(self.demod_line(now))
+
+    def feed_client(self, client: Client, blocks: list, now: float):
+        client.out.add(blocks)
+        for line, _raw, _ms in client.out.take():
+            client.send(self.line("audio", now, **{key: value for key, value in line.items() if key != "type"}))
+
+    def deliver_pcm(self, rate: int, channels: list, now: float, tick: float, digital: bool = False):
+        if self.mode == "off" or (digital and self.drop_digital()):
+            return
+        if not channels or not any(channels):
+            return
+        source_format = (rate, len(channels))
+        if source_format != self.source_format:
+            self.finish_source_audio(now)
+            self.source_format = source_format
+            self.recorder.reset(*source_format)
+        if not self.squelch_open:
+            self.squelch_open = True
+            self.tell(self.demod_line(now))
+        self.last_pcm = tick
+        listeners = collections.defaultdict(list)
+        for client in self.audio.live():
+            if not client.on:
+                continue
+            wanted = (8000, 1) if digital else (client.rate, client.channels)
+            if (client.out.rate, client.out.channels) != wanted:
+                self.finish_audio(client, now)
+                client.out.reset(*wanted)
+                client.send(self.audio_hello(*wanted, now))
+            if wanted == source_format:
+                source = self.recorder
+            else:
+                source = self.outputs.get(wanted)
+                if source is None:
+                    source = self.outputs[wanted] = SourceAudioOut()
+                    source.reset(*wanted)
+                    self.converters[wanted] = AudioConverter(*source_format, *wanted)
+            if client.out.source is not source:
+                client.out.source = source
+                # Do not play samples captured before this listener joined.
+                # Headers permit a decoder to start at the next complete 20 ms block.
+                client.out.skip = any(source.pending)
+            listeners[wanted].append(client)
+
+        # The canonical encoder runs even without listeners, and is reused on an exact format match.
+        self.recorder.add(channels)
+        encoded = {source_format: self.recorder.encode()}
+        for line, raw, ms in self.recorder.take():
+            self.ring.add(raw, ms, line["rate"], line["channels"])
+        for wanted, source in list(self.outputs.items()):
+            if wanted not in listeners:
+                del self.outputs[wanted]
+                del self.converters[wanted]
+                continue
+            source.add(self.converters[wanted].take(channels))
+            encoded[wanted] = source.encode()
+            source.take()  # Retain at most one partial packet, as for the canonical source.
+        for wanted, peers in listeners.items():
+            for client in peers:
+                self.feed_client(client, encoded[wanted], now)
+
+    def finish_audio(self, client: Client, now: float, tail: bool = True):
+        if tail and client.out.source is not None:
+            client.out.add(client.out.source.tail())
+        lines = client.out.take(final=True)
+        for line, _raw, _ms in lines:
+            client.send(self.line("audio", now, **{key: value for key, value in line.items() if key != "type"}))
+        if client.out.seq:
+            client.send(self.line("audio-end", now, seq=client.out.seq, ms=client.out.ms))
+        client.out.reset(client.out.rate, client.out.channels)
+
+    def finish_source_audio(self, now: float):
+        """Flush each shared format once, then end each independent listener segment."""
+        sources = {**self.outputs}
+        if self.source_format is not None:
+            sources[self.source_format] = self.recorder
+        for wanted, source in sources.items():
+            blocks = source.encode(final=True)
+            for client in self.audio.live() if self.audio else []:
+                if client.on and client.out.source is source:
+                    self.feed_client(client, blocks, now)
+            for line, raw, ms in source.take(final=True):
+                if source is self.recorder:
+                    self.ring.add(raw, ms, line["rate"], line["channels"])
+            source.packets.seq = source.packets.ms = 0
+        self.converters.clear()
+        self.outputs.clear()
+        for client in self.audio.live() if self.audio else []:
+            if client.on:
+                self.finish_audio(client, now, tail=False)
+
+    def silence(self, now: float, tick: float):
+        ended = self.squelch_open and self.last_pcm and tick - self.last_pcm >= 0.1
+        digital_end = self.digital and self.squelch_open and self.slot_state and not any(
+            state == 2 and not self.encrypted.get(slot) for slot, state in self.slot_state.items())
+        if ended or digital_end:
+            self.squelch_open = False
+            self.finish_source_audio(now)
+            self.tell(self.demod_line(now))
+
+    def send_recording(self, client: Client, now: float):
+        # Immutable bytes are shared with the ring; only a bounded tuple of references is copied.
+        chunks, milliseconds = tuple(self.ring.chunks), self.ring.ms
+
+        def lines():
+            for seq, (data, _ms, rate, channels) in enumerate(chunks):
+                yield self.line("recording", now, id="last", seq=seq, rate=rate, channels=channels,
+                                blockSamples=rate // 50, data=b64(data))
+            yield self.line("recording-end", now, id="last", ms=milliseconds)
+
+        client.replay(lines())
+
+    def on_op(self, client: Client, message: dict, now: float, tick: float):
+        if client.closed:
+            return
+        op = message.get("op")
+        if not isinstance(op, str):
+            self.reject(client, op, "unknown")
+            return
+        if client.kind == "audio":
+            self.on_audio_op(client, op, message, now)
+            return
+        if op == "tune":
+            if not self.move_center(message.get("center"), now):
+                self.reject(client, op, "out of range")
+        elif op == "rate":
+            if not self.apply_rate(message.get("rate"), now):
+                self.reject(client, op, "out of range")
+        elif op == "gain":
+            if not self.apply_gain(message.get("gain"), now):
+                self.reject(client, op, "out of range")
+        elif op == "view":
+            if not self.apply_view(client, message):
+                self.reject(client, op, "out of range")
+        elif op == "demod":
+            self.pending_demod = message
+            # Off must release the digital rate constraint before a following tune/rate command.
+            self.flush_demod(tick, now, force=self.last_demod == 0 or message.get("mode") == "off")
+        elif op == "slot":
+            if whole_number(message.get("slot"), 1, 2) is None:
+                self.reject(client, op, "out of range")
+            else:
+                self.slot = message["slot"]
+                self.tell(self.demod_line(now))
+        elif op == "scope":
+            if not isinstance(message.get("on"), bool):
+                self.reject(client, op, "out of range")
+            else:
+                client.scope = message["on"]
+        elif op == "record":
+            if message.get("id") != "last":
+                self.reject(client, op, "out of range")
+            else:
+                self.send_recording(client, now)
+        else:
+            self.reject(client, op, "unknown")
+
+    def on_audio_op(self, client: Client, op: str, message: dict, now: float):
+        if op == "audio":
+            if message.get("on") is False:
+                client.on = False
+                self.finish_audio(client, now)
+                return
+            if message.get("on") is not True:
+                self.reject(client, op, "out of range")
+                return
+            rate, channels = message.get("rate", 16000), message.get("channels", 1)
+            if type(rate) is not int or type(channels) is not int or rate not in (8000, 16000, 48000) or \
+                    channels not in (1, 2) or (channels == 2 and rate != 48000):
+                self.reject(client, op, "out of range")
+                return
+            if self.digital:
+                rate, channels = 8000, 1
+            if client.on:
+                self.finish_audio(client, now)
+            client.rate, client.channels, client.on = rate, channels, True
+            client.out.reset(rate, channels)
+            client.send(self.audio_hello(rate, channels, now))
+        elif op == "record":
+            if message.get("id") != "last":
+                self.reject(client, op, "out of range")
+            else:
+                self.send_recording(client, now)
+        else:
+            self.reject(client, op, "unknown")
+
+    def flush_demod(self, tick: float, now: float, force: bool = False):
+        if self.pending_demod is None:
+            return
+        if not force and self.last_demod and tick - self.last_demod < 0.05:
+            return
+        message, self.pending_demod = self.pending_demod, None
+        self.last_demod = tick
+        # The op's client is gone here; a refusal has nobody to tell unless we kept it. Keep the client on the message.
+        client = message.pop("_client", None)
+        if not self.apply_demod(message, now) and client is not None and not client.closed:
+            self.reject(client, "demod", "out of range")
+
+    def close_udp(self):
+        sock, self.udp = self.udp, None
+        if self.udp_stopped is not None:
+            self.udp_stopped.set()
+        if sock is not None:
+            sock.close()
+        if self.udp_thread is not None:
+            self.udp_thread.join(timeout=0.5)
+            self.udp_thread = None
+
+    def open_udp(self, port: int, gen: int):
+        """A fresh socket drops old kernel datagrams; the reader retains its generation."""
+        self.close_udp()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.bind(("127.0.0.1", port))
+            sock.settimeout(0.2)
+        except OSError as exc:
+            receiver.log(f"Can't take dsd-neo's voice on UDP port {port} ({exc.strerror})")
+            sock.close()
+            return
+        self.udp = sock
+        stopped = self.udp_stopped = threading.Event()
+
+        def read():
+            while not stopped.is_set():
+                try:
+                    data, _addr = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                self.events.put(("pcm", data, gen))
+
+        self.udp_thread = threading.Thread(target=read, daemon=True)
+        self.udp_thread.start()
+
+    def handle(self, item, now: float, tick: float):
+        kind = item[0]
+        if kind in ("api", "api-open", "api-answer", "api-failed", "pcm", "trace", "decoder-exit"):
+            if len(item) != 3 or item[2] != self.dec_gen or not self.digital:
+                return None
+        if kind == "join":
+            _kind, client, prepare = item
+            if not client.closed:
+                try:
+                    prepare(client)
+                except Exception:
+                    client.close()
+                    raise
+                client.ready = True
+        elif kind == "op":
+            _kind, client, message = item
+            if message.get("op") == "demod" and client.kind == "picture":
+                message = dict(message, _client=client)
+                self.pending_demod = message
+                self.flush_demod(tick, now, force=self.last_demod == 0 or message.get("mode") == "off")
+                return
+            self.on_op(client, message, now, tick)
+        elif kind == "frame":
+            _kind, frame_kind, payload = item
+            if frame_kind == 1:
+                parsed = parse_spectrum(payload)
+                if parsed:
+                    # id must change every frame even when the bytes repeat
+                    parsed["id"] = time.monotonic_ns()
+                    self.frame = parsed
+                    self.last_frame = tick
+                    self.guard.observe(parsed["clip"], parsed["peak"])
+            elif frame_kind == 2 and not self.digital:
+                parsed = parse_audio(payload)
+                if parsed:
+                    self.deliver_pcm(parsed["rate"], parsed["channels"], now, tick)
+            elif frame_kind == 3:
+                self.on_scope(payload, now, tick)
+            elif frame_kind == 4:
+                self.on_rds(payload, now)
+        elif kind == "stderr":
+            message = item[1]
+            name = message.get("kind")
+            if name == "clip":
+                fraction = finite(message.get("fraction"))
+                if fraction is not None:
+                    self.guard.observe(max(0.0, fraction), None)
+            elif name == "error" and message.get("text"):
+                receiver.log(f"airbear-pan: {message['text']}")
+            elif name == "rtl":
+                self.on_rtl(message, now)
+            elif name == "demod":
+                if "stereo" in message and self.mode == "wfm":
+                    self.stereo = bool(message.get("stereo"))
+                if "open" in message and message.get("open") is False and self.squelch_open:
+                    self.last_pcm = min(self.last_pcm, tick - 0.1)
+        elif kind == "pcm":
+            if self.digital:
+                left, right = split_stereo(item[1])
+                if left:
+                    chosen = right if self.playing_slot() == 2 and left != right else left
+                    if left != right and self.playing_slot() not in (2,):
+                        chosen = right if self.slot == 2 and self.playing_slot() != 1 else left
+                    self.deliver_pcm(8000, [chosen], now, tick, digital=True)
+        elif kind == "api":
+            self.on_api(item[1], now)
+        elif kind == "api-failed":
+            self.api_up = False
+            if self.api is not None:
+                self.api.close()
+                self.api = None
+            if self.digital:
+                self.ensure_api()
+        elif kind == "trace":
+            self.on_trace(item[1], now, tick)
+        elif kind == "decoder-exit":
+            _kind, proc, gen = item
+            if self.dec is proc:
+                self.stop_decoder()
+                self.hold_decoder = tick + 1
+                self.tell(self.demod_line(now))
+        elif kind == "pan-closed":
+            return "airbear-pan stopped"
+        elif kind == "pan-bad":
+            return "airbear-pan wrote a frame this could not read"
+        return None
+
+    def run(self, status_path: str):
+        stopping = []
+        for number in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(number, lambda *_numbers: stopping.append(True))
+        failed = None
+        try:
+            while not stopping and not failed:
+                try:
+                    item = self.events.get(timeout=0.05)
+                except queue.Empty:
+                    item = None
+                now, tick = time.time(), time.monotonic()
+                if item is not None:
+                    try:
+                        failed = self.handle(item, now, tick) or failed
+                    except Exception as error:
+                        receiver.log(f"Dropped a {item[0]} event that failed: {type(error).__name__}: {error}")
+                try:
+                    self.flush_demod(tick, now)
+                    # Joins and asynchronous reader/writer closes also change demand.
+                    self.push_view()
+                    self.pump_spectrum(now, tick)
+                    self.silence(now, tick)
+                    gain = self.guard.step(tick)
+                    if gain is not None:
+                        receiver.log(f"gain now {self.guard.gain} dB")
+                        self._gain_applied(now)
+                    if self.digital and self.dec is None and tick >= self.hold_decoder:
+                        self.start_decoder()
+                    if self.pan is not None and self.pan.proc.poll() is not None:
+                        failed = failed or f"airbear-pan stopped (exit status {self.pan.proc.returncode})"
+                    elif self.last_frame and tick - self.last_frame > self.stall:
+                        failed = failed or f"airbear-pan sent nothing for {self.stall:g} seconds"
+                    elif not self.last_frame and tick - self.booted > self.stall:
+                        failed = failed or f"airbear-pan sent nothing for {self.stall:g} seconds"
+                    if tick - self.last_report >= 60:
+                        self.last_report = tick
+                        self.tell(self.feed_status(now))
+                    if tick - self.last_status >= 5:
+                        self.last_status = tick
+                        try:
+                            receiver.write_json(status_path, self.status_file(now))
+                        except OSError:
+                            pass
+                    self.flush_settings(tick)
+                except Exception as error:
+                    receiver.log(f"Dropped a housekeeping step that failed: {type(error).__name__}: {error}")
+        finally:
+            try:
+                os.remove(status_path)
+            except OSError:
+                pass
+            self.flush_settings(time.monotonic(), force=True)
+            self.stop_decoder()
+            if self.pan is not None:
+                stop_group(self.pan.proc)
+            if self.udp is not None:
+                try:
+                    self.udp.close()
+                except OSError:
+                    pass
+            if self.picture:
+                self.picture.close()
+            if self.audio:
+                self.audio.close()
+        if failed and not stopping:
+            receiver.log(failed)
+            sys.exit(1)
+
+
+def settings(config: dict) -> dict:
+    """The spectrum keys, checked the way airbear apply checks them. One it would refuse is logged and is the default."""
+
+    def checked(key: str, lower: bool = True) -> str:
+        value = str(config.get(key, receiver.DEFAULTS[key])).strip()
+        value = value.lower() if lower else value
+        problem = receiver.setting_problem(key, value)
+        if problem:
+            receiver.log(f"{key}={value} in airbear.conf: {problem} Using {receiver.DEFAULTS[key]}.")
+            return str(receiver.DEFAULTS[key])
+        return value
+
+    center, rate = checked("SPECTRUM_CENTER", lower=False), checked("SPECTRUM_RATE", lower=False)
+    gain, mode = checked("SPECTRUM_GAIN"), checked("SPECTRUM_MODE")
+    vfo, bandwidth = checked("SPECTRUM_VFO", lower=False), checked("SPECTRUM_BANDWIDTH", lower=False)
+    deemph = checked("SPECTRUM_DEEMPH")
+    return {"center": receiver.spectrum_hertz(center), "rate": receiver.SPECTRUM_RATE_HZ[rate],
+            "gain": None if gain == "auto" else int(gain), "mode": mode, "vfo": receiver.spectrum_hertz(vfo),
+            "bandwidth": int(bandwidth), "deemph": int(deemph)}
+
+
+def main(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(description="AirBear spectrum: a window on one dongle, levels and audio.")
+    parser.add_argument("--port", type=int, default=receiver.SPECTRUM_PORT)
+    parser.add_argument("--audio-port", type=int, default=receiver.SPECTRUM_AUDIO_PORT)
+    parser.add_argument("--api-port", type=int, default=4425)
+    parser.add_argument("--dsd-audio-port", type=int, default=4424)
+    parser.add_argument("--rtl-port", type=int, default=4426)
+    parser.add_argument("--pan", default=PAN, help="airbear-pan, or a stand-in (test/fake-pan.py)")
+    parser.add_argument("--decoder", default=receiver.DSDNEO, help="dsd-neo, or a stand-in (test/fake-dsd-neo.py)")
+    parser.add_argument("--config", default=receiver.CONFIG_PATH)
+    parser.add_argument("--run-dir", help=f"for the status file ({receiver.RUN_DIR})")
+    parser.add_argument("--state-dir", help="for runtime settings and gain memory (default /var/lib/airbear, or with --run-dir, its state/)")
+    parser.add_argument("--dongle", metavar="INDEX[:SERIAL]", help="this dongle, not the spectrum job's")
+    parser.add_argument("--stall-seconds", type=float, default=5)
+    args = parser.parse_args(argv)
+    if not 1 <= args.rtl_port <= 65535:
+        parser.error("--rtl-port must be from 1 to 65535")
+
+    run_dir = args.run_dir or receiver.RUN_DIR
+    state_dir = args.state_dir or (os.path.join(run_dir, "state") if args.run_dir else receiver.STATE_DIR)
+    status_path = os.path.join(run_dir, os.path.basename(receiver.SPECTRUM_STATUS_PATH))
+    args.gain_path = os.path.join(state_dir, os.path.basename(receiver.SPECTRUM_GAIN_PATH))
+    os.makedirs(run_dir, exist_ok=True)
+    os.makedirs(state_dir, exist_ok=True)
+    try:
+        os.remove(status_path)
+    except OSError:
+        pass
+
+    config = receiver.read_config(args.config)
+    if not args.dongle and str(config.get("SPECTRUM_DONGLE", "auto")).strip().lower() == "none":
+        receiver.sleep_forever("Spectrum is switched off (SPECTRUM_DONGLE=none in /etc/airbear/airbear.conf)")
+
+    service = Spectrum(args, config)
+    service.picture = Port(args.port, service.events, service.prepare_picture)
+    service.audio = Port(args.audio_port, service.events, service.prepare_audio)
+
+    if args.dongle:
+        index, _, serial = args.dongle.partition(":")
+        service.dongle_key = serial or f"#{index}"
+        service.ppm = 0
+    else:
+        choice, dongles = receiver.wait_for_role_dongle("spectrum")
+        if choice == "none":
+            receiver.sleep_forever("Spectrum is switched off (SPECTRUM_DONGLE=none in /etc/airbear/airbear.conf)")
+        index = str(choice.index)
+        service.dongle_key = receiver.dongle_key(choice, dongles)
+        config = receiver.read_config(args.config)
+        service.configure(config)
+        service.ppm = receiver.correction_for("spectrum", config, found=(choice, dongles)) or 0
+
+    service.load_gain()
+    work = os.path.join(run_dir, "spectrum")
+    os.makedirs(work, exist_ok=True)
+    service.work = work
+    service.env = os.environ.copy()
+    service.env["HOME"] = work
+    pan_cmd = [sys.executable, "-u", args.pan] if args.pan.endswith(".py") else [args.pan]
+    service.pan = Pan(pan_cmd, service.events, service.env, work)
+    service.pan.send({"cmd": "open", "index": int(index), "ppm": int(service.ppm)})
+    service.pan.send({"cmd": "rate", "rate": service.rate})
+    service.push_tune()
+    service.pan.send({"cmd": "gain", "gain": service.guard.gain})
+    service.push_view()
+    if service.digital:
+        service.pan.send({"cmd": "rtl_tcp", "on": True, "port": service.rtl_port})
+        service.push_demod()
+        service.ensure_decoder()
+    else:
+        service.push_demod()
+    receiver.log(f"Spectrum at {receiver.dmr_frequency_text(service.center)}, span {service.rate / 1e6:.3f} MHz, "
+                 f"from dongle {service.dongle_key}, gain {service.guard.gain} dB"
+                 + (" (auto)" if service.guard.auto else "")
+                 + (f", correcting {service.ppm} ppm" if service.ppm else "")
+                 + f"; picture on {args.port}, audio on {args.audio_port}")
+    try:
+        receiver.write_json(status_path, service.status_file(time.time()))
+    except OSError:
+        pass
+    service.run(status_path)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,286 @@
+#!/usr/bin/python3
+#
+# Radiosondes: serves the weather balloons this receiver hears on TCP port 4030, for the app.
+#
+# Runs radiosonde_auto_rx, which comes with AirBear, on the sonde dongle. It scans SONDE_BAND (400.05 to 406 MHz) for
+# radiosondes, or watches only the frequencies in SONDE_FREQUENCIES, works out each one's type, and runs the decoder
+# for it. AirBear's patch to it sends every field of each frame, as JSON, to UDP 127.0.0.1:4031; this passes each one
+# on as a line on TCP port 4030, adding "received", the receiver's clock (the frame's "datetime" is the sonde's):
+#
+#   {"frame":1476665471,"id":"DFM-26041559","datetime":"2026-10-22T00:51:11.000Z","lat":33.0412,"lon":-84.2884,
+#    "alt":29953.0,...,"type":"DFM17","subtype":"DFM17","freq":"403.0100 MHz","snr":14.2,...,
+#    "received":"2026-10-22T00:51:13.853Z"}
+#
+# auto_rx takes its dongle by serial number, and the rtl-sdr tools it runs take a serial that reads as a number for a
+# dongle's position in USB order, so this waits for a dongle whose serial is its own ("sudo airbear setup" gives it
+# one), with port 4030 open meanwhile. It writes auto_rx's settings to /run/airbear/sonde/station.cfg from
+# /usr/lib/airbear/station.cfg.in each time it starts. Nothing goes to SondeHub unless SONDEHUB_CALLSIGN is set, and
+# auto_rx's web page listens on 127.0.0.1:5000 only (ssh -L 5000:127.0.0.1:5000 to the Pi, then
+# http://localhost:5000/, shows the scan and the decoders).
+#
+# auto_rx keeps its working files (the scan's power readings) in /run/airbear/sonde/log, or, with SONDE_LOGS=yes, a
+# log for each sonde in /var/lib/airbear/sonde/log too. Writes what it's doing to /run/airbear/sonde.json for
+# "airbear status". If auto_rx stops, this stops too, and systemd starts both again.
+#
+import json
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/lib/airbear")
+
+from airbear_receiver import (RUN_DIR, SONDE_STATUS_PATH, STATE_DIR, LineServer, correction_for, is_yes, log,
+                              read_config, receiver_time, sleep_forever, sonde_band, sonde_frequencies,
+                              sonde_mode_text, sondehub_callsign, station_location, wait_for_role_dongle, write_json)
+
+PORT = 4030
+UDP_PORT = 4031  # from auto_rx, on 127.0.0.1 only
+WEB_PORT = 5000  # auto_rx's web page, on 127.0.0.1 only
+AUTORX = "/usr/lib/airbear/auto_rx"
+TEMPLATE = "/usr/lib/airbear/station.cfg.in"
+SONDE_DIR = f"{RUN_DIR}/sonde"
+STATION_CFG = f"{SONDE_DIR}/station.cfg"
+WORK_LOG_DIR = f"{SONDE_DIR}/log"
+KEPT_LOG_DIR = f"{STATE_DIR}/sonde/log"
+STATUS_SECONDS = 5
+HEARD_SECONDS = 600  # sondes the status file lists
+STOP_SECONDS = 10
+
+
+#
+# MARK: - Settings
+#
+def station_config(template: str, config: dict, serial: str, location, ppm: int = 0) -> str:
+    """auto_rx's station.cfg: the template with airbear.conf's settings, and the dongle's frequency correction (`ppm`),
+    where its placeholders are."""
+    frequencies = sonde_frequencies(config.get("SONDE_FREQUENCIES", "scan"))
+    low, high = sonde_band(config.get("SONDE_BAND", ""))
+    callsign = sondehub_callsign(config.get("SONDEHUB_CALLSIGN", ""))
+    latitude, longitude = location or (0.0, 0.0)  # 0, 0: auto_rx skips its distance filter
+    values = {
+        "@DEVICE@": serial,
+        "@PPM@": str(int(ppm)),
+        "@BIAS_TEE@": str(is_yes(config.get("SONDE_BIAS_TEE", "no"))),
+        "@MIN_FREQ@": f"{low}",
+        "@MAX_FREQ@": f"{high}",
+        "@ONLY_SCAN@": json.dumps(frequencies),
+        "@LATITUDE@": f"{latitude:.5f}",
+        "@LONGITUDE@": f"{longitude:.5f}",
+        "@CALLSIGN@": callsign or "N0CALL",
+        "@SONDEHUB@": str(callsign is not None),
+        "@SONDE_LOGS@": str(is_yes(config.get("SONDE_LOGS", "no"))),
+        "@UDP_PORT@": str(UDP_PORT),
+    }
+    for key, value in values.items():
+        template = template.replace(key, value)
+    return template
+
+
+#
+# MARK: - Frames
+#
+def frame_line(datagram: bytes, now: float):
+    """The line for the app from one of auto_rx's datagrams, with "received" added, and the frame; None for
+    anything that isn't a JSON object. Python's json writes NaN for a float that isn't a number, which isn't JSON, so
+    such values become null; the line is ASCII, with anything else escaped. One that can't be read some other way
+    raises (RecursionError, for arrays nested deeper than Python 3.11's json reads), for Forwarder.step to log."""
+    try:
+        frame = json.loads(datagram.decode("utf-8", "replace"), parse_constant=lambda _: None)
+    except ValueError:
+        return None
+    if not isinstance(frame, dict):
+        return None
+    frame["received"] = receiver_time(now)
+    return json.dumps(frame, separators=(",", ":")), frame
+
+
+def number(value):
+    """A frame's number, or None for auto_rx's sentinels for none (-1, -273, -9999) and anything that isn't one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return None if value in (-1, -273, -9999) else value
+
+
+class Heard:
+    """The sondes heard lately, for the status file."""
+
+    def __init__(self):
+        self.sondes = {}
+
+    def add(self, frame: dict, now: float):
+        sonde_id = frame.get("id")
+        if not isinstance(sonde_id, str) or not sonde_id:
+            return
+        entry = self.sondes.setdefault(sonde_id, {"id": sonde_id, "frames": 0})
+        entry["frames"] += 1
+        entry["last"] = int(now)
+        entry["type"] = frame.get("type")
+        entry["subtype"] = frame.get("subtype")
+        entry["frequency"] = number(frame.get("freq_float"))
+        entry["altitude"] = number(frame.get("alt"))
+        entry["climb"] = number(frame.get("vel_v"))
+
+    def recent(self, now: float) -> list:
+        for sonde_id in [k for k, v in self.sondes.items() if now - v["last"] > HEARD_SECONDS]:
+            del self.sondes[sonde_id]
+        return sorted(self.sondes.values(), key=lambda s: s["last"], reverse=True)
+
+
+def decoder_task(tasks, serial: str):
+    """What auto_rx's task list (GET /get_task_list) says the dongle is doing: ("scanning", None), ("decoding",
+    {"type": "DFM", "frequency": 403.01}), ("idle", None), or (None, None) if it can't tell."""
+    task = (tasks or {}).get(serial) if isinstance(tasks, dict) else None
+    if not isinstance(task, dict):
+        return None, None
+    name = str(task.get("task", ""))
+    if name == "Scanning":
+        return "scanning", None
+    if name.startswith("Decoding"):
+        frequency = task.get("freq")
+        return "decoding", {"type": task.get("type"),
+                            "frequency": frequency / 1e6 if isinstance(frequency, (int, float)) else 0}
+    return "idle", None
+
+
+def task_list():
+    """auto_rx's task list from its web page, or None: not up yet, or an answer that isn't one (HTTP that isn't, or
+    JSON nested too deep to read, either of which used to end the service), and the status file says less."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{WEB_PORT}/get_task_list", timeout=1) as response:
+            return json.loads(response.read())
+    except Exception:
+        return None
+
+
+#
+# MARK: - Main
+#
+def clear_status():
+    try:
+        os.remove(SONDE_STATUS_PATH)
+    except OSError:
+        pass
+
+
+class Forwarder:
+    """The frames' way through: datagrams from auto_rx in on UDP, lines out to the app's clients, and the status."""
+
+    def __init__(self, server: LineServer, serial: str, frequencies: list, band: tuple, callsign,
+                 udp_port: int = UDP_PORT):
+        self.server = server
+        self.serial = serial
+        self.frequencies = frequencies
+        self.band = band
+        self.callsign = callsign
+        self.mode = sonde_mode_text(frequencies, band)
+        self.frames = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.frames.bind(("127.0.0.1", udp_port))
+        self.heard = Heard()
+        self.forwarded = 0
+
+    def step(self, timeout: float = 1.0):
+        """Passes on the next frame, if one comes within `timeout` seconds."""
+        try:
+            ready, _, _ = select.select([self.frames], [], [], timeout)
+        except InterruptedError:
+            return
+        if ready:
+            now = time.time()
+            datagram = self.frames.recv(65535)
+            # (a datagram costs only itself: one that can't be read, or fails in a way nothing here foresaw, is logged
+            # and dropped. Any program on the receiver can send to the port, and a frame nested too deep for json
+            # used to end the service, and auto_rx with it)
+            try:
+                made = frame_line(datagram, now)
+                if made:
+                    line, frame = made
+                    self.server.send(line)
+                    self.heard.add(frame, now)
+                    self.forwarded += 1
+            except Exception as error:
+                log(f"Dropped a datagram from auto_rx that couldn't be read: {error!r}")
+
+    def status(self, tasks, now: float) -> dict:
+        self.server.prune()
+        task, decoding = decoder_task(tasks, self.serial)
+        return {"dongle": self.serial, "frequencies": self.frequencies, "band": list(self.band), "mode": self.mode,
+                "task": task, "decoding": decoding, "sondes": self.heard.recent(now), "sondehub": self.callsign,
+                "time": int(now)}
+
+
+def main():
+    config = read_config()
+    os.makedirs(SONDE_DIR, exist_ok=True)
+    clear_status()
+
+    if config.get("SONDE_DONGLE", "auto").strip().lower() == "none":
+        sleep_forever("Sondes are switched off (SONDE_DONGLE=none in /etc/airbear/airbear.conf)")
+    # the port is open while the dongle is awaited: there's often nothing to hear anyway, a balloon being up a few
+    # hours a day
+    server = LineServer(PORT)
+    choice, dongles = wait_for_role_dongle("sonde", own_serial=True)
+    if choice == "none":
+        sleep_forever("Sondes are switched off (SONDE_DONGLE=none in /etc/airbear/airbear.conf)")
+    serial = choice.serial
+
+    config = read_config()  # (setup may have changed it while this waited)
+    callsign = sondehub_callsign(config.get("SONDEHUB_CALLSIGN", ""))
+    if config.get("SONDEHUB_CALLSIGN", "").strip() and not callsign:
+        log("SONDEHUB_CALLSIGN isn't a callsign SondeHub takes, so nothing is shared")
+    log_dir = KEPT_LOG_DIR if is_yes(config.get("SONDE_LOGS", "no")) else WORK_LOG_DIR
+    os.makedirs(log_dir, exist_ok=True)
+    with open(TEMPLATE) as f:
+        text = station_config(f.read(), config, serial, station_location(config),
+                              correction_for("sonde", config, found=(choice, dongles)))
+    with open(STATION_CFG, "w") as f:
+        f.write(text)
+
+    # the frames' way in, before auto_rx starts sending them
+    forwarder = Forwarder(server, serial, sonde_frequencies(config.get("SONDE_FREQUENCIES", "scan")),
+                          sonde_band(config.get("SONDE_BAND", "")), callsign)
+    log(f"Serving radiosondes on TCP port {PORT}; dongle {serial}, {forwarder.mode}"
+        + (f", sharing with SondeHub as {callsign}" if callsign else ""))
+
+    # (auto_rx starts each decoder in a session of its own; systemd stops them all with the unit)
+    child = subprocess.Popen([sys.executable, "auto_rx.py", "-c", STATION_CFG, "-l", log_dir], cwd=AUTORX,
+                             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, start_new_session=True)
+
+    stopping = []
+    for number_ in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number_, lambda *_: stopping.append(True))
+
+    # (the status file every five seconds by the monotonic clock: a Pi has no clock of its own, and when NTP set the
+    # receiver's clock back a day, the status file stopped until it had caught up again)
+    written = float("-inf")
+    while not stopping:
+        forwarder.step()
+        if child.poll() is not None:
+            log(f"radiosonde_auto_rx stopped (exit status {child.returncode})")
+            clear_status()
+            sys.exit(1)
+        now, tick = time.time(), time.monotonic()
+        if tick - written >= STATUS_SECONDS:
+            written = tick
+            try:
+                write_json(SONDE_STATUS_PATH, forwarder.status(task_list(), now))
+            except OSError:
+                pass
+
+    clear_status()
+    try:
+        child.send_signal(signal.SIGINT)  # auto_rx stops its decoders and exits on Ctrl-C
+        child.wait(STOP_SECONDS)
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    main()

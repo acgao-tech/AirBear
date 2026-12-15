@@ -1,0 +1,21 @@
+{
+  "description": "A sonde dongle whose serial is a number (00000001), so the Sonde feed waits for a serial of its own; its USB device can't be reset, so a new serial needs it unplugged and plugged in again (or a restart). ADS-B and APRS are fine, chosen in setup.",
+  "receiver": {"name": "balloon-pi", "addresses": ["192.168.1.31"], "id": "a7e3d1f0-2c6b-4b85-9f47-1e0c8d2b6a59"},
+  "admin": {"code": "R3VW-9TQH", "claimed": true, "claimedBy": "Owner's iPhone"},
+  "conf": {"SONDE_FREQUENCIES": "403.01"},
+  "dongles": [
+    {"index": 0, "serial": "RTL1090", "name": "Realtek, RTL2838UHIDIR", "usb": "1-1",
+     "hears": {"adsb": 812, "uat": 9, "vdl2": 0, "acars": 0, "ais": 0, "aprs": 0}},
+    {"index": 1, "serial": "AIRBEAR2", "name": "RTLSDRBlog, Blog V4", "usb": "1-2",
+     "hears": {"adsb": 0, "uat": 0, "vdl2": 0, "acars": 0, "ais": 0, "aprs": 23}},
+    {"index": 2, "serial": "00000001", "name": "Realtek, RTL2838UHIDIR", "usb": "3-1", "resets": false,
+     "hears": {"adsb": 0, "uat": 0, "vdl2": 0, "acars": 0, "ais": 0, "aprs": 0}}
+  ],
+  "remembered": {"roles": {"RTL1090": "adsb", "AIRBEAR2": "aprs", "00000001": "sonde"}, "how": "chosen"},
+  "clients": {"30047": 2, "8001": 2, "4030": 1},
+  "status": {
+    "aprs": {"hour": 37, "total": 412, "lastAgo": 40, "startedAgo": 86400, "clients": 2},
+    "gps": {"device": "/dev/ttyACM0 at 9600 baud", "fix": true, "latitude": 33.3573, "longitude": -84.5669, "satellites": 11}
+  },
+  "delay": 10
+}

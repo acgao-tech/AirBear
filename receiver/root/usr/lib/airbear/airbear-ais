@@ -1,0 +1,32 @@
+#!/bin/sh
+#
+# AIS: runs AIS-catcher, the AIS decoder that comes with AirBear, on the AIS dongle. One dongle decodes both AIS
+# channels (161.975 and 162.025 MHz). The app reads the messages as NMEA (AIVDM) from TCP port 5010.
+#
+# "airbear dongle ais index" waits for the dongle, so a missing one doesn't restart this service over and over. If
+# the dongle goes away while running, AIS-catcher exits, systemd starts this again, and it waits again.
+#
+set -eu
+
+INDEX=$(airbear dongle ais index)
+if [ "$INDEX" = none ]; then
+  echo "AIS is switched off (AIS_DONGLE=none in /etc/airbear/airbear.conf)"
+  exec sleep infinity
+fi
+
+# the dongle's frequency error in ppm (measured the first time it's used: see "Frequency correction" in
+# airbear_receiver.py); AIS's 25 kHz channels at 162 MHz need it
+PPM=$(airbear correction ais)
+CORRECTION=""
+if [ "$PPM" != 0 ]; then
+  CORRECTION="-p $PPM"
+fi
+echo "Decoding AIS from dongle $INDEX${CORRECTION:+ (correcting $PPM ppm)}"
+
+# -o 0 keeps the messages off the console; -S serves them on TCP for the app, on every interface; the tuner uses
+# its own gain control. AIS-catcher takes the dongle by index ("-d:N") rather than by serial number.
+#
+# -X off: left to itself, AIS-catcher sends everything it hears to the aiscatcher.org community hub. Nothing
+# leaves an AirBear receiver unless the person sets that up.
+# shellcheck disable=SC2086
+exec /usr/lib/airbear/AIS-catcher -d:"$INDEX" $CORRECTION -o 0 -S 5010 -X off -gr tuner auto rtlagc on

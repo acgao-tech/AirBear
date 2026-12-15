@@ -1,0 +1,22 @@
+[Unit]
+Description=AirBear remote access through Cosmic
+PartOf=airbear.target
+After=network-online.target airbear-admin.service
+Wants=network-online.target
+
+[Service]
+User=airbear
+ExecStart=/usr/lib/airbear/airbear-remote
+Restart=always
+RestartSec=15
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/airbear /run/airbear
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=airbear.target

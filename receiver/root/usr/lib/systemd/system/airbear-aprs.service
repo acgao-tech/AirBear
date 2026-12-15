@@ -1,0 +1,16 @@
+[Unit]
+Description=AirBear APRS decoder (stations, TCP port 8001)
+PartOf=airbear.target
+After=network.target
+
+[Service]
+User=airbear
+ExecStart=/usr/lib/airbear/airbear-aprs
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/airbear /var/lib/airbear

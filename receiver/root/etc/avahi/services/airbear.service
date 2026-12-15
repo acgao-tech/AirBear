@@ -1,0 +1,27 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!-- Lets the AirBear app find this receiver on the network. -->
+<service-group>
+  <name replace-wildcards="yes">AirBear on %h</name>
+  <service>
+    <type>_airbear._tcp</type>
+    <port>30003</port>
+    <txt-record>adsb=30003</txt-record>
+    <txt-record>adsbjson=30047</txt-record>
+    <txt-record>aprs=8001</txt-record>
+    <txt-record>ais=5010</txt-record>
+    <txt-record>acars=15550</txt-record>
+    <txt-record>vdl2=15555</txt-record>
+    <txt-record>uat=30979</txt-record>
+    <txt-record>fisb=30978</txt-record>
+    <txt-record>sonde=4030</txt-record>
+    <txt-record>dmr=4410</txt-record>
+    <txt-record>dmrvoice=4411</txt-record>
+    <txt-record>spectrum=4420</txt-record>
+    <txt-record>spectrumaudio=4421</txt-record>
+    <txt-record>rid=3411</txt-record>
+    <txt-record>gps=10110</txt-record>
+    <txt-record>admin=30100</txt-record>
+    <txt-record>history=30200</txt-record>
+  </service>
+</service-group>

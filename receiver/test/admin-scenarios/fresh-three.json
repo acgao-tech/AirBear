@@ -1,0 +1,18 @@
+{
+  "description": "A first setup: three identical dongles, all serial 00000001, nothing chosen yet, no GPS and no location. One has a 1090 MHz antenna, one a 2 m antenna and one a marine VHF antenna. Their USB devices can be reset, so new serial numbers take at once.",
+  "receiver": {"name": "airbear", "addresses": ["192.168.1.20"], "id": "1d0b7c52-93a4-4f2e-8e61-7c5a0f3b9d14"},
+  "admin": {"claimed": false},
+  "conf": {},
+  "dongles": [
+    {"index": 0, "serial": "00000001", "name": "Realtek, RTL2838UHIDIR", "usb": "1-1.1",
+     "hears": {"adsb": 640, "uat": 3, "vdl2": 0, "acars": 0, "ais": 0, "aprs": 0}},
+    {"index": 1, "serial": "00000001", "name": "Realtek, RTL2838UHIDIR", "usb": "1-1.2",
+     "hears": {"adsb": 2, "uat": 0, "vdl2": 0, "acars": 1, "ais": 0, "aprs": 6}},
+    {"index": 2, "serial": "00000001", "name": "Realtek, RTL2838UHIDIR", "usb": "1-1.3",
+     "hears": {"adsb": 0, "uat": 0, "vdl2": 0, "acars": 0, "ais": 14, "aprs": 1}}
+  ],
+  "services": {"airbear-adsb": "activating", "airbear-aprs": "activating", "airbear-ais": "activating"},
+  "clients": {},
+  "status": {},
+  "delay": 10
+}

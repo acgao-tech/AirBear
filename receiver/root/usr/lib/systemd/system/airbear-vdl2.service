@@ -1,0 +1,16 @@
+[Unit]
+Description=AirBear VDL Mode 2 decoder (aircraft messages, TCP port 15555)
+PartOf=airbear.target
+After=network.target airbear-datalink.service
+
+[Service]
+User=airbear
+ExecStart=/usr/lib/airbear/airbear-vdl2
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/airbear /var/lib/airbear

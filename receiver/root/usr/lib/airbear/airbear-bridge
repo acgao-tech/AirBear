@@ -1,0 +1,766 @@
+#!/usr/bin/python3
+#
+# AirBear BLE <-> TCP bridge: lets the app reach this receiver's feeds over Bluetooth LE.
+#
+# Advertises a Nordic-UART-style GATT service. The AirBear app writes commands to the command characteristic
+# and receives replies and data as notifications on the TX characteristic:
+#
+#   CONNECT:<token>:<host>:<port>   ->  ABM:CONNECTED:<token>:<stream-id>:
+#                                       ABM:ERROR:<token>:<length>:<message>       (HELLO:2 clients only)
+#   DISCONNECT:<stream-id>          ->  ABM:DISCONNECTED:<stream-id>:
+#   SEND:<stream-id>:<bytes>            no reply; writes the bytes after the second colon into the stream's TCP
+#                                       connection (airbear-admin's requests, and the DMR voice port's), for the
+#                                       device that opened it only;
+#                                       ABM:ERROR otherwise. A request longer than one write takes several, in order.
+#   HELLO:<version>                     no reply; version 2+ handles ABM:ERROR per stream
+#   SHUTDOWN                        ->  ABM:SHUTTING_DOWN:   and powers off the Pi, if ALLOW_SHUTDOWN=yes in
+#                                       /etc/airbear/airbear.conf; otherwise ABM:ERROR (HELLO:2 clients only)
+#
+#   ABM:DATA:<stream-id>:<length>:<bytes>    TCP data, split across as many notifications as it needs
+#   ABM:DISCONNECTED:<stream-id>:            the TCP side closed the stream
+#
+# Stream ids are 1-255 because the app stores them in a UInt8.
+#
+# Every D-Bus call happens on the GLib main loop. TCP connects and reads run on worker threads, which hand
+# their results to the main loop with GLib.idle_add.
+#
+# How a stream's data leaves, and what holds it back. The main loop hands each notification to D-Bus as a
+# PropertiesChanged signal on the TX characteristic, and that's the last the bridge sees of it: emitting a signal
+# returns as soon as libdbus has written it to the bus (or queued it, if the bus's socket is full), bluetoothd takes
+# it from dbus-daemon and queues a notification for each subscribed phone, and BlueZ tells a GATT application nothing
+# more: there's no completion for a notification, no flow control, and bluetoothd's queue of them has no bound (only
+# the kernel's buffer for each link, beneath it, does). So the bridge bounds what it can see: a stream's bytes read
+# from TCP that the main loop hasn't yet handed to D-Bus. Once STREAM_QUEUE_BYTES of them wait, its reader reads no
+# more of it until the main loop has sent some, and TCP holds the rest back at the service's end (the stream's socket
+# takes only STREAM_RECEIVE_BYTES ahead of being read). Each stream has its reader and its bound, so one held back
+# holds back no other, and closing a stream wakes its reader wherever it waits. The main loop hands data to D-Bus far
+# faster than Bluetooth carries it, though, so this bounds the bridge's own memory and pushes back on a service while
+# the main loop is busy: it doesn't make the Bluetooth link's speed felt by the services. When the feeds bring more
+# than the link carries, the backlog builds in bluetoothd, first in first out across every stream, and a service
+# writing to the bridge still sees a fast client. (A phone confirms an indication, but only one can be outstanding at a
+# time, a few KB a second at best, and the app subscribes to notifications. Pacing the notifications to what the link
+# carries would need its speed, which BlueZ doesn't give either; Docs/DMR.md's live test is to measure it.)
+#
+# Runs as the airbear user. To power off, it creates /run/airbear/poweroff, which airbear-poweroff.path watches.
+# SIGTERM (systemctl stop) and Ctrl-C end the main loop, so its streams are closed and its status file removed.
+#
+import collections
+import os
+import signal
+import socket
+import sys
+import threading
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/lib/airbear")
+
+from airbear_receiver import BLUETOOTH_STATUS_PATH, RUN_DIR, is_yes, read_config, write_json
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+# Nordic UART Service UUIDs
+NUS_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+NUS_TX_UUID      = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  # Notify (TX from peripheral to central)
+NUS_RX_UUID      = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"  # Write  (RX from central to peripheral) - unused here
+CMD_UUID         = "6e400004-b5a3-f393-e0a9-e50e24dcca9e"  # Custom command write
+
+BLUEZ_SERVICE            = "org.bluez"
+OBJECT_MANAGER_INTERFACE = "org.freedesktop.DBus.ObjectManager"
+DBUS_PROP_IFACE          = "org.freedesktop.DBus.Properties"
+
+CONFIG = read_config()
+DEVICE_NAME = CONFIG["BLUETOOTH_NAME"] or "AirBear Receiver"
+ALLOW_SHUTDOWN = is_yes(CONFIG["ALLOW_SHUTDOWN"])
+
+# Anyone in Bluetooth range can write commands, so the bridge only reaches AirBear's own feeds on this Pi.
+# It must not become a proxy into the network or to other local services.
+ALLOWED_HOSTS = {"localhost", "127.0.0.1", "::1"}
+ALLOWED_PORTS = {
+    30047,  # readsb JSON (ADS-B), what the app reads
+    30003,  # readsb SBS (ADS-B), for older versions of the app and its fallback
+    8001,   # Direwolf KISS (APRS)
+    5010,   # AIS-catcher NMEA (AIS)
+    15550,  # airbear-datalink JSON lines (ACARS)
+    15555,  # airbear-datalink JSON lines (VDL2)
+    30979,  # dump978-fa JSON (UAT)
+    30978,  # dump978-fa raw frames (FIS-B: the app reads the ground station uplinks)
+    4030,   # airbear-sonde JSON lines (radiosondes)
+    4410,   # airbear-dmr JSON lines (DMR radios)
+    4411,   # airbear-dmr JSON lines (DMR voice; the app asks for it with SEND)
+    4420,   # airbear-spectrum JSON lines (the spectrum picture; clients send op lines)
+    4421,   # airbear-spectrum JSON lines (spectrum audio; the app asks for it with SEND)
+    3411,   # airbear-rid JSON lines (Remote ID)
+    10110,  # airbear-gps NMEA (GPS)
+    30100,  # airbear-admin JSON lines (managing the receiver; changes need its admin code)
+    30200,  # airbear-history JSON lines (the permanent record; the app's History window reads it)
+}
+
+# a stream for each of the app's feeds (fourteen with DMR, its voice and history, sixteen with spectrum's picture
+# and audio), and some to spare. Two more from one phone, the picture and the audio, used to meet a cap of 16 on a
+# receiver where every feed is open.
+MAX_STREAMS_PER_DEVICE = 20
+# Of them, to the DMR voice port: airbear-dmr holds each address to four clients (its PEER_CLIENTS), but not the
+# receiver's own, which the bridge connects from for every phone, so this is the same limit for a phone over Bluetooth.
+# One phone could otherwise take every place on the port. Spectrum audio is the same idea, on 4421.
+VOICE_PORT                            = 4411
+MAX_VOICE_STREAMS_PER_DEVICE          = 4
+SPECTRUM_AUDIO_PORT                   = 4421
+MAX_SPECTRUM_AUDIO_STREAMS_PER_DEVICE = 4
+CONNECT_TIMEOUT        = 5
+READ_SIZE              = 4096
+# A stream's bytes read from TCP and not yet handed to D-Bus, at most (see the top): its reader reads another
+# READ_SIZE only while it fits. What the stream's socket takes ahead of being read is kept small too, so that a stream
+# held back holds its service back after a few KB more, rather than the hundreds of KB a receive buffer grows to.
+STREAM_QUEUE_BYTES     = 8192
+STREAM_RECEIVE_BYTES   = 16384  # (Linux doubles it for its bookkeeping; a Mac, where the tests run, keeps more)
+MAX_ERROR_BYTES        = 100  # an ERROR must fit in one notification; the app doesn't reassemble them
+
+# Notification payload when a device's MTU is unknown. Otherwise MTU - 3.
+DEFAULT_NOTIFY_BYTES = 180
+
+ADVERTISE_RETRY_SECONDS = 10
+STATUS_SECONDS = 5
+
+
+def log(message: str):
+    print(message, flush=True)
+
+
+#
+# MARK: - Bridge
+#
+def connect(host: str, port: int) -> socket.socket:
+    """socket.create_connection(), with the socket's receive buffer set to STREAM_RECEIVE_BYTES before it connects,
+    since that's when TCP settles how much it may be sent ahead of being read (and set, it no longer grows)."""
+    problem = OSError(f"{host} has no address")
+    for family, kind, protocol, _, address in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        sock = socket.socket(family, kind, protocol)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, STREAM_RECEIVE_BYTES)
+            sock.settimeout(CONNECT_TIMEOUT)
+            sock.connect(address)
+            sock.settimeout(None)
+            return sock
+        except OSError as e:
+            problem = e
+            sock.close()
+    raise problem
+
+
+class Stream:
+    """One of a device's TCP connections. Its reader thread counts what it reads into `queued` (queue()) and the main
+    loop counts it out again once it's handed to D-Bus (sent()); the reader waits for room under STREAM_QUEUE_BYTES
+    before each read (room()), and `closed` set under the condition (close()) wakes it there."""
+
+    def __init__(self, sid: int, token: str, device: str, sock: socket.socket, port=None):
+        self.sid = sid
+        self.token = token
+        self.device = device
+        self.sock = sock
+        self.port = port
+        self.closed = False  # closed by the bridge (DISCONNECT, BLE disconnect), not by the TCP side
+        self.queued = 0      # bytes read from TCP that the main loop hasn't handed to D-Bus yet
+        self.condition = threading.Condition()
+
+    def room(self) -> bool:
+        """Waits until another READ_SIZE fits under STREAM_QUEUE_BYTES: False if the stream is closed meanwhile."""
+        with self.condition:
+            while not self.closed and self.queued + READ_SIZE > STREAM_QUEUE_BYTES:
+                self.condition.wait()
+            return not self.closed
+
+    def queue(self, count: int):
+        with self.condition:
+            self.queued += count
+
+    def sent(self, count: int):
+        with self.condition:
+            self.queued -= count
+            self.condition.notify_all()
+
+    def close(self):
+        with self.condition:
+            self.closed = True
+            self.condition.notify_all()
+
+
+class Device:
+    def __init__(self):
+        self.mtu = None
+        self.version = 1
+        self.connecting = collections.Counter()  # port -> connects under way
+
+
+class Bridge:
+    """Streams and commands. Runs entirely on the main loop, except for the worker threads it starts."""
+
+    def __init__(self, notify, schedule=None, poweroff=None):
+        self.notify = notify          # sends one notification payload (main loop)
+        self.schedule = schedule or GLib.idle_add  # runs a function on the main loop, from any thread
+        self.poweroff = poweroff or self._poweroff
+        self.streams = {}             # stream id -> Stream
+        self.devices = {}             # device path -> Device
+        self.next_sid = 1
+
+    # MARK: Commands
+
+    def handle_write(self, value: bytes, device: str, mtu=None):
+        """A write to the command characteristic. SEND's bytes go on as they came, newline and all; anything else is a
+        command in text."""
+        if value.startswith(b"SEND:"):
+            self.handle_send(value[5:], device, mtu)
+        else:
+            self.handle_command(value.decode("utf-8", errors="replace").strip(), device, mtu)
+
+    def handle_send(self, args: bytes, device: str, mtu=None):
+        info = self.devices.setdefault(device, Device())
+        if mtu:
+            info.mtu = int(mtu)
+        sid_text, colon, data = args.partition(b":")
+        try:
+            sid = int(sid_text) if colon else None
+        except ValueError:
+            sid = None
+        stream = self.streams.get(sid)
+        # only the device that opened a stream may write to it: every device receives every stream's data, but
+        # no one writes into another's
+        if stream is None or stream.device != device:
+            self.send_error("", device, f"No stream {sid_text.decode('utf-8', 'replace')[:8]} to send to")
+            return
+        # Without waiting: this is the main loop, which every stream's data goes through. A service that isn't taking
+        # what it's sent has filled a socket buffer at each end (a hundred KB or more: thousands of the app's
+        # requests), and the stream is closed, as one that can't be sent to. sendall() used to wait, and the main
+        # loop, every stream's data, with it. Now that a stream's reader waits for the main loop (STREAM_QUEUE_BYTES),
+        # that could even hold until the service gave up: airbear-dmr's voice port reads no more from a client whose
+        # answers it hasn't taken, and those answers would have waited for the main loop.
+        try:
+            taken = stream.sock.send(data, socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            taken = 0
+        except OSError as e:
+            log(f"Stream {sid}: couldn't send ({e})")
+            taken = None
+        if taken != len(data):
+            if taken is not None:
+                log(f"Stream {sid}: its service isn't taking what's sent to it")
+            self.close_stream(stream)
+            self.send(f"ABM:DISCONNECTED:{sid}:".encode("utf-8"))
+
+    def handle_command(self, cmd: str, device: str, mtu=None):
+        info = self.devices.setdefault(device, Device())
+        if mtu:
+            info.mtu = int(mtu)
+
+        log(f"Received command: {cmd} (from {device})")
+
+        if cmd.startswith("CONNECT:"):
+            self._connect(cmd[8:], device, info)
+        elif cmd.startswith("DISCONNECT:"):
+            self._disconnect(cmd[11:], device)
+        elif cmd.startswith("HELLO:"):
+            try:
+                info.version = int(cmd[6:])
+            except ValueError:
+                pass
+        elif cmd == "SHUTDOWN":
+            if not ALLOW_SHUTDOWN:
+                self.send_error("", device, "Shutting down from the app is switched off on this receiver")
+                return
+            self.send(b"ABM:SHUTTING_DOWN:")
+            try:
+                self.poweroff()
+            except Exception as e:
+                self.send_error("", device, f"Shutdown failed: {e}")
+
+    def _connect(self, args: str, device: str, info: Device):
+        # CONNECT:token:host:port (the token is a UUID, so it has no colons)
+        token, _, target = args.partition(":")
+        host, _, port_str = target.rpartition(":")
+        host = host.strip("[]")
+
+        try:
+            port = int(port_str)
+        except ValueError:
+            self.send_error(token, device, "Bad CONNECT format")
+            return
+
+        if host not in ALLOWED_HOSTS or port not in ALLOWED_PORTS:
+            self.send_error(token, device, f"Not allowed: {host}:{port}")
+            return
+
+        owned = [s.port for s in self.streams.values() if s.device == device] + list(info.connecting.elements())
+        if len(owned) >= MAX_STREAMS_PER_DEVICE:
+            self.send_error(token, device, "Too many streams")
+            return
+        if port == VOICE_PORT and owned.count(VOICE_PORT) >= MAX_VOICE_STREAMS_PER_DEVICE:
+            self.send_error(token, device, "Too many voice streams")
+            return
+        if port == SPECTRUM_AUDIO_PORT and owned.count(SPECTRUM_AUDIO_PORT) >= MAX_SPECTRUM_AUDIO_STREAMS_PER_DEVICE:
+            self.send_error(token, device, "Too many spectrum audio streams")
+            return
+
+        info.connecting[port] += 1
+        threading.Thread(target=self._connect_worker, args=(token, host, port, device, info), daemon=True).start()
+
+    def _connect_worker(self, token, host, port, device, info):
+        try:
+            sock = connect(host, port)
+        except OSError as e:
+            self.schedule(self._connect_failed, token, host, port, device, info, str(e))
+            return
+        self.schedule(self._connected, token, host, port, device, info, sock)
+
+    def _connect_failed(self, token, host, port, device, info, error):
+        info.connecting[port] -= 1
+        if self.devices.get(device) is info:
+            self.send_error(token, device, f"{host}:{port}: {error}")
+        return False
+
+    def _connected(self, token, host, port, device, info, sock):
+        info.connecting[port] -= 1
+
+        # the device disconnected (or reconnected, which is a new Device) while we were connecting
+        if self.devices.get(device) is not info:
+            sock.close()
+            return False
+
+        sid = self._allocate_sid()
+        if sid is None:
+            sock.close()
+            self.send_error(token, device, "Too many streams")
+            return False
+
+        stream = Stream(sid, token, device, sock, port)
+        self.streams[sid] = stream
+        self.send(f"ABM:CONNECTED:{token}:{sid}:".encode("utf-8"))
+        log(f"Stream {token} / {sid} connected to {host}:{port}")
+
+        threading.Thread(target=self._read_worker, args=(stream,), daemon=True).start()
+        return False
+
+    def _disconnect(self, sid_str: str, device: str):
+        try:
+            sid = int(sid_str)
+        except ValueError:
+            return
+
+        # Only the device that opened a stream may close it. With two devices connected, each receives the
+        # other's DATA, and the app closes stream ids it doesn't know.
+        stream = self.streams.get(sid)
+        if stream is None or stream.device != device:
+            return
+
+        self.close_stream(stream)
+        self.send(f"ABM:DISCONNECTED:{sid}:".encode("utf-8"))
+        log(f"Stream {sid} disconnected")
+
+    def _allocate_sid(self):
+        # Round-robin through 1-255 so a just-closed id isn't reused while its last frames may be in flight.
+        for _ in range(255):
+            sid = self.next_sid
+            self.next_sid = sid % 255 + 1
+            if sid not in self.streams:
+                return sid
+        return None
+
+    # MARK: Streams
+
+    def _read_worker(self, stream: Stream):
+        # (no more read while STREAM_QUEUE_BYTES of the stream's wait for the main loop: TCP holds the rest back)
+        try:
+            while stream.room():
+                data = stream.sock.recv(READ_SIZE)
+                if not data:
+                    break
+                stream.queue(len(data))
+                self.schedule(self._on_data, stream, data)
+        except OSError:
+            pass
+        except Exception as e:  # (a bug: the stream ended, rather than left holding one of the device's few)
+            log(f"Stream {stream.sid}: couldn't read ({e!r})")
+        finally:
+            self.schedule(self._on_stream_ended, stream)
+
+    def _on_data(self, stream: Stream, data: bytes):
+        # Handed to D-Bus, the bytes are gone as far as the bridge can tell (see the top), and its reader may read more.
+        try:
+            if self.streams.get(stream.sid) is stream:
+                self.send(f"ABM:DATA:{stream.sid}:{len(data)}:".encode("utf-8") + data)
+        finally:
+            stream.sent(len(data))
+        return False
+
+    def _on_stream_ended(self, stream: Stream):
+        # Streams the bridge closed itself were already removed, and the app told if needed.
+        if self.streams.get(stream.sid) is stream:
+            self.close_stream(stream)
+            self.send(f"ABM:DISCONNECTED:{stream.sid}:".encode("utf-8"))
+            log(f"Stream {stream.sid} ended by the TCP side")
+        return False
+
+    def close_stream(self, stream: Stream):
+        stream.close()  # wakes the reader thread if it's waiting for room...
+        if self.streams.get(stream.sid) is stream:
+            del self.streams[stream.sid]
+        try:
+            stream.sock.shutdown(socket.SHUT_RDWR)  # ...or for TCP
+        except OSError:
+            pass
+        stream.sock.close()
+
+    def close_all(self, reason: str):
+        streams = list(self.streams.values())
+        for stream in streams:
+            self.close_stream(stream)
+        if streams:
+            log(f"Closed {len(streams)} stream(s): {reason}")
+
+    def device_disconnected(self, device: str):
+        self.devices.pop(device, None)
+        streams = [s for s in self.streams.values() if s.device == device]
+        for stream in streams:
+            self.close_stream(stream)
+        if streams:
+            log(f"Closed {len(streams)} stream(s): {device} disconnected")
+
+    # MARK: Notifications
+
+    def send(self, payload: bytes):
+        size = self._notify_size()
+        for i in range(0, len(payload), size):
+            self.notify(payload[i:i + size])
+
+    def send_error(self, token: str, device: str, message: str):
+        log(f"Error for {token or 'command'}: {message}")
+
+        # App versions before HELLO:2 fail every stream on any ERROR, then wait for a BLE reconnect.
+        # They get no reply instead, time out, and retry just that stream.
+        info = self.devices.get(device)
+        if info is None or info.version < 2:
+            return
+
+        body = message.encode("utf-8")[:MAX_ERROR_BYTES]
+        self.send(f"ABM:ERROR:{token}:{len(body)}:".encode("utf-8") + body)
+
+    def _notify_size(self):
+        # Every subscribed device receives every notification, so use the smallest MTU of those with streams.
+        owners = {s.device for s in self.streams.values()}
+        mtus = [d.mtu for path, d in self.devices.items() if path in owners and d.mtu]
+        if not mtus:
+            return DEFAULT_NOTIFY_BYTES
+        return max(20, min(512, min(mtus) - 3))
+
+    @staticmethod
+    def _poweroff():
+        # airbear-poweroff.path sees the file and powers off as root
+        with open(f"{RUN_DIR}/poweroff", "w"):
+            pass
+
+
+#
+# MARK: - GATT objects
+#
+def find_adapter(bus):
+    remote_om = dbus.Interface(bus.get_object(BLUEZ_SERVICE, "/"), OBJECT_MANAGER_INTERFACE)
+    objects = remote_om.GetManagedObjects()
+    for o, props in objects.items():
+        if "org.bluez.Adapter1" in props:
+            return o
+    return None
+
+
+class PropertiesMixin:
+    @dbus.service.method(DBUS_PROP_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        props = self.get_properties()
+        return props.get(interface, {})
+
+    # BlueZ expects this signal for notifications and for general property updates.
+    @dbus.service.signal(DBUS_PROP_IFACE, signature="sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
+
+class GattService(PropertiesMixin, dbus.service.Object):
+    def __init__(self, bus, base_path, index, uuid, primary=True):
+        self.path = f"{base_path}/service{index}"
+        self.bus = bus
+        self.uuid = uuid
+        self.primary = primary
+        self.characteristics = []
+        super().__init__(bus, self.path)
+
+    def add_characteristic(self, characteristic):
+        self.characteristics.append(characteristic)
+
+    def get_properties(self):
+        return {
+            "org.bluez.GattService1": {
+                "UUID": self.uuid,
+                "Primary": dbus.Boolean(self.primary),
+                "Characteristics": dbus.Array([dbus.ObjectPath(c.path) for c in self.characteristics], signature="o"),
+            }
+        }
+
+
+class GattCharacteristic(PropertiesMixin, dbus.service.Object):
+    def __init__(self, bus, service_path, index, uuid, flags):
+        self.path = f"{service_path}/char{index}"
+        self.bus = bus
+        self.uuid = uuid
+        self.flags = flags
+        self.write_callback = None
+        self.notify_callback = None  # called with True/False as notifications are enabled/disabled
+
+        self._value = dbus.ByteArray(b"")
+        self._notifying = False
+
+        super().__init__(bus, self.path)
+
+    def get_properties(self):
+        return {
+            "org.bluez.GattCharacteristic1": {
+                "Service": dbus.ObjectPath(self.path.rsplit("/char", 1)[0]),
+                "UUID": self.uuid,
+                "Flags": dbus.Array(self.flags, signature="s"),
+                "Value": self._value,
+            }
+        }
+
+    @dbus.service.method("org.bluez.GattCharacteristic1", in_signature="a{sv}", out_signature="ay")
+    def ReadValue(self, options):
+        return self._value
+
+    @dbus.service.method("org.bluez.GattCharacteristic1", in_signature="aya{sv}")
+    def WriteValue(self, value, options):
+        if self.write_callback:
+            self.write_callback(bytes(value), options)
+
+    # BlueZ calls StartNotify when the first central subscribes, and StopNotify when the last one leaves.
+    @dbus.service.method("org.bluez.GattCharacteristic1")
+    def StartNotify(self):
+        if not self._notifying:
+            self._notifying = True
+            if self.notify_callback:
+                self.notify_callback(True)
+
+    @dbus.service.method("org.bluez.GattCharacteristic1")
+    def StopNotify(self):
+        if self._notifying:
+            self._notifying = False
+            if self.notify_callback:
+                self.notify_callback(False)
+
+    def notify(self, payload: bytes):
+        if not self._notifying:
+            return
+        self._value = dbus.ByteArray(payload)
+        self.PropertiesChanged("org.bluez.GattCharacteristic1", {"Value": self._value}, [])
+
+
+class GattApplication(dbus.service.Object):
+    def __init__(self, bus, base_path):
+        self.path = base_path
+        self.services = []
+        super().__init__(bus, self.path)
+
+    def add_service(self, service):
+        self.services.append(service)
+
+    @dbus.service.method(OBJECT_MANAGER_INTERFACE, out_signature="a{oa{sa{sv}}}")
+    def GetManagedObjects(self):
+        response = {}
+        for service in self.services:
+            response[dbus.ObjectPath(service.path)] = service.get_properties()
+            for ch in service.characteristics:
+                response[dbus.ObjectPath(ch.path)] = ch.get_properties()
+        return response
+
+
+class Advertisement(PropertiesMixin, dbus.service.Object):
+    def __init__(self, bus, base_path, index, name, service_uuids):
+        self.path = f"{base_path}/advertisement{index}"
+        self.bus = bus
+        self.type = "peripheral"
+        self.service_uuids = service_uuids
+        self.local_name = name
+        super().__init__(bus, self.path)
+
+    def get_properties(self):
+        return {
+            "org.bluez.LEAdvertisement1": {
+                "Type": self.type,
+                "ServiceUUIDs": dbus.Array(self.service_uuids, signature="s"),
+                "LocalName": self.local_name,
+            }
+        }
+
+    @dbus.service.method("org.bluez.LEAdvertisement1")
+    def Release(self):
+        log("Advertisement released")
+
+
+#
+# MARK: - Main
+#
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    mainloop = GLib.MainLoop()
+    exit_code = 0
+
+    def fail(message):
+        nonlocal exit_code
+        log(message)
+        exit_code = 1
+        mainloop.quit()
+
+    adapter = find_adapter(bus)
+    if not adapter:
+        log("Bluetooth adapter not found")
+        sys.exit(1)
+
+    # an adapter that's switched off can't advertise
+    adapter_props = dbus.Interface(bus.get_object(BLUEZ_SERVICE, adapter), DBUS_PROP_IFACE)
+    try:
+        if not adapter_props.Get("org.bluez.Adapter1", "Powered"):
+            log("Switching the Bluetooth adapter on")
+            adapter_props.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
+    except dbus.DBusException as e:
+        log(f"Couldn't switch the Bluetooth adapter on: {e}")
+
+    gatt_mgr = dbus.Interface(bus.get_object(BLUEZ_SERVICE, adapter), "org.bluez.GattManager1")
+    adv_mgr  = dbus.Interface(bus.get_object(BLUEZ_SERVICE, adapter), "org.bluez.LEAdvertisingManager1")
+
+    base_path = "/org/airbear/ble"
+
+    # Build GATT tree
+    app = GattApplication(bus, base_path)
+    service = GattService(bus, base_path, 0, NUS_SERVICE_UUID, primary=True)
+    app.add_service(service)
+
+    # TX notify characteristic
+    tx_char = GattCharacteristic(bus, service.path, 0, NUS_TX_UUID, ["notify"])
+    service.add_characteristic(tx_char)
+
+    # RX write characteristic (unused)
+    rx_char = GattCharacteristic(bus, service.path, 1, NUS_RX_UUID, ["write"])
+    service.add_characteristic(rx_char)
+
+    # Command write characteristic
+    cmd_char = GattCharacteristic(bus, service.path, 2, CMD_UUID, ["write"])
+    service.add_characteristic(cmd_char)
+
+    bridge = Bridge(notify=tx_char.notify)
+
+    def on_command(value: bytes, options):
+        bridge.handle_write(value, str(options.get("device", "unknown")), options.get("mtu"))
+
+    def on_notifying(notifying: bool):
+        # Before the first subscriber, or after the last one leaves, no one can receive any stream's data.
+        bridge.close_all("notifications enabled" if notifying else "no centrals subscribed")
+
+    cmd_char.write_callback = on_command
+    tx_char.notify_callback = on_notifying
+
+    # When a central disconnects, close its streams so they can't leak into a later connection.
+    def device_props_changed(interface, changed, invalidated, path=None):
+        if interface == "org.bluez.Device1" and "Connected" in changed and not bool(changed["Connected"]):
+            bridge.device_disconnected(str(path))
+
+    bus.add_signal_receiver(
+        device_props_changed,
+        dbus_interface=DBUS_PROP_IFACE,
+        signal_name="PropertiesChanged",
+        path_keyword="path",
+    )
+
+    # If bluetoothd restarts, our registrations are gone. Exit so systemd starts us again.
+    def bluez_owner_changed(name, old_owner, new_owner):
+        if name == BLUEZ_SERVICE and old_owner and not new_owner:
+            fail("bluetoothd went away")
+
+    bus.add_signal_receiver(
+        bluez_owner_changed,
+        dbus_interface="org.freedesktop.DBus",
+        signal_name="NameOwnerChanged",
+        arg0=BLUEZ_SERVICE,
+    )
+
+    advertising = {"failed": False, "registered": False, "problem": None}
+
+    # for "airbear status"
+    def write_status():
+        try:
+            write_json(BLUETOOTH_STATUS_PATH, {
+                "name": DEVICE_NAME,
+                "advertising": advertising["registered"],
+                "connected": len(bridge.devices),
+                "problem": advertising["problem"],
+            })
+        except OSError:
+            pass
+        return True
+
+    GLib.timeout_add_seconds(STATUS_SECONDS, write_status)
+
+    def register_advertisement():
+        adv_mgr.RegisterAdvertisement(advertisement.path, dbus.Dictionary({}, signature="sv"),
+                                      reply_handler=on_register_adv,
+                                      error_handler=on_register_adv_error)
+        return False
+
+    def on_register_adv():
+        advertising.update(failed=False, registered=True, problem=None)
+        write_status()
+        log(f"BLE peripheral advertising as '{DEVICE_NAME}'")
+
+    # Advertising fails while the controller can't advertise, e.g. while a central is still connected after a
+    # restart. The GATT service keeps working for connected centrals, so retry rather than exit.
+    def on_register_adv_error(e):
+        if not advertising["failed"]:
+            log(f"Failed to register advertisement (retrying every {ADVERTISE_RETRY_SECONDS}s): {e}")
+            advertising.update(failed=True, problem="can't advertise yet; retrying")
+            write_status()
+        GLib.timeout_add_seconds(ADVERTISE_RETRY_SECONDS, register_advertisement)
+
+    advertisement = Advertisement(bus, base_path, 0, DEVICE_NAME, [NUS_SERVICE_UUID])
+
+    def on_register_app():
+        log("GATT application registered")
+        register_advertisement()
+
+    def on_register_app_error(e):
+        fail(f"Failed to register application: {e}")
+
+    # IMPORTANT:
+    # Register asynchronously *after* the GLib main loop starts pumping events.
+    # Otherwise BlueZ's internal call to GetManagedObjects() will time out and you'll get:
+    #   org.freedesktop.DBus.Error.NoReply  +  'No object received'
+    def do_register():
+        gatt_mgr.RegisterApplication(app.path, {},
+                                     reply_handler=on_register_app,
+                                     error_handler=on_register_app_error)
+        return False  # run once
+
+    GLib.idle_add(do_register)
+    # systemctl stop's SIGTERM, and Ctrl-C, end the main loop, so what follows it runs. There was no handler, and the
+    # bridge died of SIGTERM on the spot, leaving its status file behind: airbear status went on saying phones were
+    # connected to a bridge that wasn't running, and advertising while the next one started.
+    for number in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, number, lambda: mainloop.quit() or False)
+    mainloop.run()
+
+    bridge.close_all("exiting")
+    try:
+        os.remove(BLUETOOTH_STATUS_PATH)
+    except OSError:
+        pass
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()

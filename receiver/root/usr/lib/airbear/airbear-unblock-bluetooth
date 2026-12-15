@@ -1,0 +1,10 @@
+#!/bin/sh
+#
+# Bluetooth can start out blocked (rfkill) on Raspberry Pi OS. The bridge needs it, so unblock it. Runs as root
+# before the bridge starts.
+#
+for radio in /sys/class/rfkill/rfkill*; do
+  [ "$(cat "$radio/type" 2>/dev/null)" = bluetooth ] || continue
+  [ "$(cat "$radio/soft" 2>/dev/null)" = 1 ] && echo 0 > "$radio/soft" && echo "Unblocked $(cat "$radio/name")"
+done
+exit 0

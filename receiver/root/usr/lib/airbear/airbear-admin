@@ -1,0 +1,962 @@
+#!/usr/bin/python3
+#
+# AirBear admin: lets the app manage this receiver's hardware, on TCP port 30100 over the network, and over Bluetooth
+# through airbear-bridge: which dongle does which job, serial numbers, the settings each job needs, listening to find
+# which antenna is on which dongle, restarting and shutting down. Docs/Receiver-Management.md is the protocol, the
+# contract between this and the app.
+#
+# JSON, one object a line, both ways. A client is sent {"event":"hello",...} and the state when it connects; it sends
+# requests with an id of its own and gets one reply to each; events without an id (the state whenever it changes,
+# listening's progress) go to every client. Reading the state needs nothing; changing anything needs the admin code
+# ("auth"), which the first app to manage the receiver is given ("claim").
+#
+# Runs as the airbear user, which can list the dongles, listen with the decoders, write serial numbers and reset a
+# dongle's USB device. Everything else (airbear.conf, the services, rebooting) it asks of "airbear apply", as root,
+# through /run/airbear/apply.json (request_apply).
+#
+# With --simulate, the hardware, the services, their status files and airbear apply's systemctl come from a scenario
+# (test/admin-scenarios/), and the state is kept in --state-dir, for the app's tests and screenshots on a Mac:
+#
+#   python3 airbear-admin --simulate test/admin-scenarios/atc-pi2.json --port 30100 --state-dir /tmp/admin
+#
+# (atc-pi2-dmr.json is atc-pi2 on 30 October 2026, ready for its Nooelec to take the DMR job.)
+#
+import argparse
+import hmac
+import json
+import os
+import re
+import socket
+import sys
+import threading
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # beside it in the source, as installed
+sys.path.insert(1, "/usr/lib/airbear")
+
+import airbear_receiver as receiver  # noqa: E402
+from airbear_receiver import (ADMIN_PORT, LISTEN_BANDS, RADIO_UNITS, ROLES, SERIAL_PATTERN, SETTINGS,  # noqa: E402
+                              Dongle, Probe, accept_connections, changelog_version, dongle_key, keep_alive, log,
+                              request_lines, role_name)
+
+PROTOCOL = 1
+STATE_SECONDS = 3  # how often the state is looked at while anyone is connected
+LONGEST_LINE = 65536
+WRONG_CODE_SECONDS = 2  # a wrong code is answered after this long
+WRONG_CODES_PER_CONNECTION = 5  # then the connection is closed
+WRONG_CODES_PER_WINDOW = 20  # wrong codes from anyone in WRONG_CODE_WINDOW...
+WRONG_CODE_WINDOW = 600
+LOCKOUT_SECONDS = 600  # ...refuse every auth and claim for this long
+SERIAL_WAIT_SECONDS = 15  # for reset dongles to come back with their new serials
+
+# what needs the code, and what can't run while listening or writing serials (one at a time for the whole receiver)
+NEEDS_CODE = {"assign", "settings", "serials", "listen", "cancel", "restart", "shutdown", "code", "remote"}
+ONE_AT_A_TIME = {"assign", "settings", "serials", "listen", "restart", "shutdown"}
+
+
+class Refused(Exception):
+    """A request answered with an error: `code` is one of the protocol's (invalid, unauthorized, bad-code, locked,
+    claimed, busy, not-allowed, failed, cancelled, unknown-op), `message` says why in words the app can show."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class Client:
+    """One connection: its socket, whether it has given the code, and its wrong codes."""
+
+    def __init__(self, conn: socket.socket, address):
+        self.conn = conn
+        self.address = address
+        self.authorized = False
+        self.wrong = 0
+        self.lock = threading.Lock()
+        self.closed = False
+
+    def send(self, message: dict) -> bool:
+        """Sends one line without waiting: a client too far behind to take it whole is let go, and reconnects."""
+        data = (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
+        with self.lock:
+            if self.closed:
+                return False
+            try:
+                sent = 0
+                while sent < len(data):
+                    sent += self.conn.send(data[sent:], socket.MSG_DONTWAIT)
+                return True
+            except OSError:
+                pass
+        self.close()
+        return False
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)  # wakes the reading thread
+        except OSError:
+            pass
+        self.conn.close()
+
+
+#
+# MARK: - Hardware
+#
+class Hardware:
+    """This Pi's dongles and services. airbear-admin --simulate replaces it with Simulation."""
+
+    simulated = False
+
+    def __init__(self):
+        self.probe = Probe()
+
+    def apply(self, request: dict) -> dict:
+        """What airbear apply answered: {"seq": n, "ok": true}, or "ok": false with the "error"."""
+        return receiver.request_apply(request)
+
+    def listen(self, band: str, chosen: list[Dongle], dongles: list[Dongle], seconds: int, config: dict, reported,
+               cancelled: threading.Event) -> dict:
+        return receiver.listen_on(band, chosen, dongles, seconds, config, reported, cancelled)
+
+    def stop_listening(self):
+        receiver.stop_listening()
+
+    def write_serials(self, serials: dict, dongles: list[Dongle]):
+        return receiver.write_serials(serials, dongles, SERIAL_WAIT_SECONDS)
+
+
+SYSTEMCTL_STAND_IN = '''#!{python}
+# systemctl for airbear-admin --simulate: records what airbear apply asks of it in services.json, beside it.
+import json, os, sys
+path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "services.json")
+args = [a for a in sys.argv[1:] if not a.startswith("--")]
+with open(path) as f:
+    services = json.load(f)
+action, units = args[0], args[1:]
+if action in ("reboot", "poweroff"):
+    services["power"] = action
+for unit in units:
+    for name in ({radio} if unit == "airbear.target" else [unit]):
+        services[name] = "inactive" if action == "stop" else "active"
+with open(path + ".tmp", "w") as f:
+    json.dump(services, f)
+os.replace(path + ".tmp", path)
+'''
+
+
+class Simulation(Hardware):
+    """The hardware from a scenario, for the app's tests: dongles, services, status files, listen counts and EEPROM
+    writes come from it and change as requests are made. airbear apply is the real one, run here on an airbear.conf in
+    the state directory, with a stand-in systemctl that records what it's asked in services.json; dongles.json,
+    admin.json and listen.json are kept there too, and hardware.json, the dongles as they now are (so a serial number
+    written stays written when the server is started again). A scenario is
+
+      {"receiver": {"name", "addresses", "version", "id"}, "admin": {"code", "claimed", "claimedBy"},
+       "conf": {airbear.conf values}, "remembered": dongles.json, "corrections": corrections.json,
+       "services": {unit: state}, "clients": {port: count}, "status": {"aprs", "datalink", "sonde", "dmr", "gps": the
+       status files, with "startedAgo" for "started" so many seconds ago, and so on}, "delay": seconds a whole listen
+       takes (0: at once),
+       "dongles": [{"index", "serial", "name", "usb", "hears": {band: count}, "opens": false for one that can't be
+       opened, "resets": false for one that has to be replugged for a new serial, "eepromFails": true}]}"""
+
+    simulated = True
+
+    def __init__(self, scenario_path: str, state_dir: str, listen_seconds: float | None = None):
+        with open(scenario_path) as f:
+            self.scenario = json.load(f)
+        self.state_dir = os.path.abspath(state_dir)
+        os.makedirs(self.state_dir, exist_ok=True)
+        self.listen_seconds = float(self.scenario.get("delay", 0)) if listen_seconds is None else listen_seconds
+        self.lock = threading.Lock()
+        self.admin = None  # the Admin, for its connections
+
+        # where the receiver keeps things, here
+        receiver.STATE_DIR = receiver.RUN_DIR = self.state_dir
+        receiver.ROLES_PATH = self.path("dongles.json")
+        receiver.ADMIN_PATH = self.path("admin.json")
+        receiver.ADMIN_STATUS_PATH = self.path("admin-status.json")
+        receiver.LISTEN_PATH = self.path("listen.json")
+        receiver.CORRECTIONS_PATH = self.path("corrections.json")
+        receiver.DMR_GAIN_PATH = self.path("dmr.json")
+        receiver.SYSTEMCTL = self.path("systemctl")
+        info = self.scenario.get("receiver") or {}
+        receiver.VERSION = info.get("version") or changelog_version() or "1.8.0"
+        self.config_path = self.path("airbear.conf")
+        self.hardware_path = self.path("hardware.json")
+        self.services_path = self.path("services.json")
+
+        if not os.path.exists(self.hardware_path):
+            receiver.write_json(self.hardware_path, {"dongles": self.scenario.get("dongles") or []})
+        if not os.path.exists(self.services_path):
+            services = {unit: "active" for unit in RADIO_UNITS + ("airbear-datalink",)}
+            receiver.write_json(self.services_path, services | (self.scenario.get("services") or {}))
+        with open(self.path("systemctl"), "w") as f:
+            f.write(SYSTEMCTL_STAND_IN.format(python=sys.executable, radio=repr(list(RADIO_UNITS))))
+        os.chmod(self.path("systemctl"), 0o755)
+        if not os.path.exists(self.config_path):
+            with open(shipped_config()) as f, open(self.config_path, "w") as out:
+                out.write(f.read())
+            if self.scenario.get("conf"):
+                receiver.write_config_values(self.scenario["conf"], self.config_path)
+        if not os.path.exists(receiver.ROLES_PATH) and self.scenario.get("remembered"):
+            receiver.write_json(receiver.ROLES_PATH, self.scenario["remembered"])
+        if not os.path.exists(receiver.CORRECTIONS_PATH) and self.scenario.get("corrections"):
+            receiver.write_json(receiver.CORRECTIONS_PATH, self.scenario["corrections"])
+        if not os.path.exists(receiver.ADMIN_PATH):
+            admin = self.scenario.get("admin") or {}
+            identity = receiver.admin_identity()
+            identity.update({k: v for k, v in admin.items() if k in ("code", "claimed", "claimedBy")})
+            if info.get("id"):
+                identity["id"] = info["id"]
+            receiver.save_admin_identity(identity)
+        self.probe = SimulatedProbe(self)
+
+    def path(self, name: str) -> str:
+        return os.path.join(self.state_dir, name)
+
+    def entries(self) -> list[dict]:
+        return (receiver.read_json(self.hardware_path) or {}).get("dongles") or []
+
+    def entry(self, entries: list[dict], index: int) -> dict:
+        return next(e for e in entries if e.get("index") == index)
+
+    def apply(self, request: dict) -> dict:
+        with self.lock:
+            receiver._apply_seq[0] += 1
+            seq = receiver._apply_seq[0]
+            receiver.write_json(self.path("apply.json"), dict(request, seq=seq))
+            receiver.apply(self.path("apply.json"), self.path("apply-result.json"), self.config_path)
+            result = receiver.read_json(self.path("apply-result.json")) or \
+                {"seq": seq, "ok": False, "error": "no answer"}
+            services = receiver.read_json(self.services_path) or {}
+            power = services.pop("power", None)
+            if power:
+                receiver.write_json(self.services_path, services)
+        if power:
+            threading.Thread(target=self.reboot if power == "reboot" else self.poweroff, daemon=True).start()
+        return result
+
+    def reboot(self):
+        """Every connection drops, as it would; dongles waiting to be replugged come back with their new serials."""
+        log("(simulated) rebooting")
+        with self.lock:
+            entries = self.entries()
+            for e in entries:
+                if e.get("pending"):
+                    e["serial"] = e.pop("pending")
+            receiver.write_json(self.hardware_path, {"dongles": entries})
+            services = receiver.read_json(self.services_path) or {}
+            receiver.write_json(self.services_path, services | {unit: "active" for unit in RADIO_UNITS})
+        if self.admin:
+            self.admin.close_all()
+
+    def poweroff(self):
+        log("(simulated) powering off")
+        if self.admin:
+            self.admin.close_all()
+        time.sleep(0.5)
+        os._exit(0)
+
+    def listen(self, band, chosen, dongles, seconds, config, reported, cancelled):
+        total = sum(s for _, s in LISTEN_BANDS)
+        if cancelled.wait(self.listen_seconds * seconds / total):
+            return {}
+        entries = self.entries()
+        counts = {}
+        for d in chosen:
+            e = self.entry(entries, d.index)
+            count = int((e.get("hears") or {}).get(band, 0)) if e.get("opens", True) else -1
+            counts[dongle_key(d, dongles)] = count
+            reported(dongle_key(d, dongles), count)
+        return counts
+
+    def stop_listening(self):
+        pass
+
+    def write_serials(self, serials, dongles):
+        replug, problems, written = False, [], {}
+        with self.lock:
+            entries = self.entries()
+            for index, serial in serials.items():
+                e = self.entry(entries, index)
+                if e.get("eepromFails"):
+                    problems.append(f"dongle {index}: Error writing eeprom (simulated)")
+                    continue
+                written[index] = serial
+                if e.get("resets", True):
+                    e["serial"] = serial
+                else:
+                    e["pending"] = serial
+                    replug = True
+            receiver.write_json(self.hardware_path, {"dongles": entries})
+        moves = receiver.serial_moves(written, dongles)
+        if moves:
+            receiver.move_remembered_roles(moves, pending=replug)
+        return replug, problems
+
+    def clients(self, port: int) -> int:
+        if port == ADMIN_PORT:
+            return len(self.admin.clients) if self.admin else 0
+        return int((self.scenario.get("clients") or {}).get(str(port), 0))
+
+
+class SimulatedProbe(Probe):
+    """receiver_state()'s view of the simulated receiver."""
+
+    def __init__(self, simulation: Simulation):
+        self.simulation = simulation
+        s = receiver
+        self.status_files = {s.APRS_STATUS_PATH: "aprs", s.DATALINK_STATUS_PATH: "datalink",
+                             s.SONDE_STATUS_PATH: "sonde", s.DMR_STATUS_PATH: "dmr", s.GPS_STATUS_PATH: "gps"}
+
+    def config(self) -> dict:
+        return receiver.read_config(self.simulation.config_path)
+
+    def dongles(self) -> list[Dongle]:
+        return sorted((Dongle(e["index"], e.get("name", "Realtek, RTL2838UHIDIR"), e.get("serial", ""))
+                       for e in self.simulation.entries() if not e.get("unplugged")), key=lambda d: d.index)
+
+    def usb(self) -> list[dict]:
+        return [{"port": e.get("usb", f"1-{e['index'] + 1}"), "serial": e.get("serial", ""), "bus": "1",
+                 "device": str(e["index"] + 2), "path": ""}
+                for e in sorted(self.simulation.entries(), key=lambda e: e["index"]) if not e.get("unplugged")]
+
+    def services(self, units: list[str]) -> dict:
+        states = receiver.read_json(self.simulation.services_path) or {}
+        return {unit: states.get(unit, "active") for unit in units}
+
+    def clients(self, port: int) -> int:
+        return self.simulation.clients(port)
+
+    def read(self, path: str):
+        name = self.status_files.get(path)
+        if name is None:
+            return receiver.read_json(path)
+        status = (self.simulation.scenario.get("status") or {}).get(name)
+        return with_times(status, time.time()) if status is not None else None
+
+    def hostname(self) -> str:
+        return (self.simulation.scenario.get("receiver") or {}).get("name") or "airbear"
+
+    def addresses(self) -> list[str]:
+        return (self.simulation.scenario.get("receiver") or {}).get("addresses") or ["127.0.0.1"]
+
+
+def with_times(value, now: float):
+    """A scenario's status file as it is now: "startedAgo": 518400 is "started" six days ago, at any depth, and
+    "time" is now."""
+    if isinstance(value, list):
+        return [with_times(v, now) for v in value]
+    if not isinstance(value, dict):
+        return value
+    out = {}
+    for key, v in value.items():
+        if key.endswith("Ago") and isinstance(v, (int, float)):
+            out[key[:-3]] = int(now - v)
+        else:
+            out[key] = with_times(v, now)
+    if "time" in value or any(k.endswith("Ago") for k in value):
+        out.setdefault("time", int(now))
+    return out
+
+
+def shipped_config() -> str:
+    """airbear.conf as the package ships it: beside the source, or as installed."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "..", "etc", "airbear", "airbear.conf")
+    return path if os.path.exists(path) else receiver.CONFIG_PATH
+
+
+#
+# MARK: - Serving
+#
+class Admin:
+    """The protocol: clients, requests, the state, and the work (listening, serial numbers) one at a time."""
+
+    def __init__(self, hardware: Hardware, port: int = ADMIN_PORT, host: str = "::"):
+        self.hardware = hardware
+        hardware.admin = self
+        self.identity = receiver.admin_identity()
+        self.identity_stamp = self._identity_stamp()
+        self.clients = set()
+        self.lock = threading.Lock()  # the clients, the identity, busy
+        self.apply_lock = threading.Lock()  # airbear apply takes one request at a time
+        self.busy = None  # {"op": "listen", "id", "band", "progress"} or {"op": "serials"}
+        self.listening = None  # {"id", "cancelled": Event}
+        # (on the monotonic clock: NTP may set the receiver's a day at once, and set back, it kept a lockout a day)
+        self.wrong_codes = []  # when each wrong code came, from anyone
+        self.locked_until = float("-inf")
+        self.last_state = None
+        self.wake = threading.Event()
+        self.status_written = None
+        self.stopped = False
+        self.watcher = threading.Thread(target=self._watch, daemon=True)
+
+        self.listener = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        self.listener.bind((host, port))
+        self.listener.listen(16)
+        self.port = self.listener.getsockname()[1]
+
+    def serve(self):
+        """Accepts connections until shutdown() closes the listener: an accept() that fails otherwise (out of file
+        descriptors, say) is tried again, rather than ending the service."""
+        self.watcher.start()
+        accept_connections(self.listener, self._take)
+
+    def _take(self, conn: socket.socket, address):
+        keep_alive(conn)
+        threading.Thread(target=self._client, args=(Client(conn, address),), daemon=True).start()
+
+    # MARK: Connections
+
+    def _client(self, client: Client):
+        # (kept here, on its own thread, so that a thread that couldn't be started leaves no client behind)
+        with self.lock:
+            self.clients.add(client)
+        try:
+            client.send(self.hello())
+            client.send({"event": "state", "state": self.state_for(client, self.current_state())})
+            self.wake.set()  # for the client count in airbear status
+            for line in request_lines(client.conn, LONGEST_LINE):
+                self.request(client, line)
+        except OSError:
+            pass
+        finally:
+            client.close()
+            with self.lock:
+                self.clients.discard(client)
+            self.wake.set()
+
+    def shutdown(self):
+        """Stops serving (the tests' servers; the service just exits)."""
+        self.stopped = True
+        self.wake.set()
+        self.listener.close()
+        self.close_all()
+        if self.watcher.is_alive():
+            self.watcher.join(5)
+
+    def close_all(self):
+        with self.lock:
+            clients = list(self.clients)
+        for client in clients:
+            client.close()
+
+    def hello(self) -> dict:
+        return {"event": "hello", "protocol": PROTOCOL,
+                "receiver": {"id": self.identity["id"], "name": self.hardware.probe.hostname(),
+                             "version": receiver.VERSION},
+                "claimed": bool(self.identity.get("claimed"))}
+
+    def broadcast(self, message: dict):
+        with self.lock:
+            clients = list(self.clients)
+        for client in clients:
+            client.send(message)
+
+    # MARK: State
+
+    def current_state(self) -> dict:
+        return receiver.receiver_state(self.hardware.probe, self.identity, self.busy,
+                                       receiver.read_json(receiver.LISTEN_PATH))
+
+    @staticmethod
+    def state_for(client: Client, state: dict) -> dict:
+        return {"receiver": state["receiver"], "authorized": client.authorized, **state}
+
+    def send_state(self, force: bool = False):
+        """Sends the state to every client when it has changed (or `force`), each with its own "authorized"."""
+        try:
+            state = self.current_state()
+        except Exception as e:  # (a status file half written, say: try again next time)
+            log(f"Couldn't work out the state: {e}")
+            return
+        text = json.dumps(state, sort_keys=True)
+        if text == self.last_state and not force:
+            return
+        self.last_state = text
+        with self.lock:
+            clients = list(self.clients)
+        for client in clients:
+            client.send({"event": "state", "state": self.state_for(client, state)})
+
+    def _watch(self):
+        """Looks at the state every few seconds while anyone is connected, and sends it when it differs."""
+        while not self.stopped:
+            self.wake.wait(STATE_SECONDS)
+            self.wake.clear()
+            if self.stopped:
+                break
+            try:
+                self._look()
+            except Exception as e:  # (looking again in a few seconds is better than never again)
+                log(f"Couldn't look at the receiver: {e!r}")
+
+    def _look(self):
+        """Notices a new code made on the Pi; sends the state if it changed; keeps airbear status's file."""
+        stamp = self._identity_stamp()
+        if stamp != self.identity_stamp:
+            self.identity_stamp = stamp
+            identity = receiver.admin_identity()
+            changed = identity.get("code") != self.identity.get("code")
+            self.identity = identity
+            if changed:
+                # (airbear code --reset) every app has to claim the receiver again, or be given the new code
+                log("The admin code was changed on the receiver; closing every connection")
+                self.close_all()
+        if self.clients:
+            self.send_state()
+        else:
+            self.last_state = None
+        self._write_status()
+
+    def _identity_stamp(self):
+        try:
+            info = os.stat(receiver.ADMIN_PATH)
+            return info.st_mtime_ns, info.st_size
+        except OSError:
+            return None
+
+    def _write_status(self):
+        status = {"port": self.port, "clients": len(self.clients), "claimed": bool(self.identity.get("claimed")),
+                  "claimedBy": self.identity.get("claimedBy")}
+        if status != self.status_written:
+            try:
+                receiver.write_json(receiver.ADMIN_STATUS_PATH, dict(status, time=int(time.time())))
+                self.status_written = status
+            except OSError:
+                pass
+
+    def save_identity(self):
+        receiver.save_admin_identity(self.identity)
+        self.identity_stamp = self._identity_stamp()
+        self.wake.set()
+
+    # MARK: Requests
+
+    def request(self, client: Client, line: bytes):
+        try:
+            message = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):  # (RecursionError: nested deeper than json reads)
+            client.send({"id": None, "ok": False, "error": "invalid", "message": "That isn't a line of JSON."})
+            return
+        rid = message.get("id") if isinstance(message, dict) else None
+        try:
+            if not isinstance(message, dict):
+                raise Refused("invalid", "A request is a JSON object.")
+            op = message.get("op")
+            handler = getattr(self, f"op_{op}", None) if isinstance(op, str) and op.isalpha() else None
+            if handler is None:
+                raise Refused("unknown-op", f"This receiver doesn't know {op!r}.")
+            if op in NEEDS_CODE and not client.authorized:
+                raise Refused("unauthorized", "This needs the receiver's admin code.")
+            if op in ONE_AT_A_TIME and self.busy:
+                raise Refused("busy", "The receiver is " + ("listening" if self.busy["op"] == "listen" else
+                                                            "writing serial numbers") + "; try again when it's done.")
+            reply = handler(client, rid, message)
+        except Refused as e:
+            client.send({"id": rid, "ok": False, "error": e.code, "message": e.message})
+            if e.code == "bad-code" and client.wrong >= WRONG_CODES_PER_CONNECTION:
+                client.close()
+            return
+        except Exception as e:  # a bug here shouldn't take the server down
+            log(f"Request {op if op == 'remote' else message!r} failed: {type(e).__name__}")
+            client.send({"id": rid, "ok": False, "error": "failed", "message": f"Something went wrong: {e}"})
+            return
+        if reply is not None:  # (listen and serials reply when they're done)
+            client.send({"id": rid, "ok": True, **reply})
+
+    def check_lockout(self):
+        now = time.monotonic()
+        if now < self.locked_until:
+            minutes = int((self.locked_until - now) // 60) + 1
+            raise Refused("locked",
+                          f"Too many wrong codes. Try again in {minutes} minute{'s' if minutes != 1 else ''}.")
+
+    def op_claim(self, client: Client, rid, message: dict):
+        self.check_lockout()
+        device = message.get("device")
+        device = device.strip()[:64] if isinstance(device, str) and device.strip() else "a device"
+        with self.lock:
+            if self.identity.get("claimed"):
+                raise Refused("claimed", "Another device manages this receiver. Enter its admin code.")
+            self.identity.update(claimed=True, claimedBy=device, claimedAt=int(time.time()))
+            self.save_identity()
+        client.authorized = True
+        log(f"Claimed by {device}")
+        self.after(client)
+        return {"code": self.identity["code"]}
+
+    def op_auth(self, client: Client, rid, message: dict):
+        self.check_lockout()
+        code = message.get("code")
+        if not isinstance(code, str) or not hmac.compare_digest(receiver.normal_code(code),
+                                                                receiver.normal_code(self.identity["code"])):
+            time.sleep(WRONG_CODE_SECONDS)
+            client.wrong += 1
+            now = time.monotonic()
+            with self.lock:
+                self.wrong_codes = [t for t in self.wrong_codes if now - t < WRONG_CODE_WINDOW] + [now]
+                if len(self.wrong_codes) >= WRONG_CODES_PER_WINDOW:
+                    self.locked_until = now + LOCKOUT_SECONDS
+                    self.wrong_codes = []
+                    log(f"{WRONG_CODES_PER_WINDOW} wrong codes in {WRONG_CODE_WINDOW // 60} minutes; refusing every "
+                        f"code for {LOCKOUT_SECONDS // 60} minutes")
+            raise Refused("bad-code", "That isn't this receiver's admin code.")
+        client.authorized = True
+        if not self.identity.get("claimed"):
+            with self.lock:
+                self.identity.update(claimed=True, claimedAt=int(time.time()))
+                self.save_identity()
+        self.after(client)
+        return {}
+
+    def op_state(self, client: Client, rid, message: dict):
+        return {"state": self.state_for(client, self.current_state())}
+
+    def op_remote(self, client: Client, rid, message: dict):
+        """The private remote service owns credentials. Only an authorized admin can control it."""
+        action = message.get("action")
+        if action not in {"status", "start", "complete", "sponsor", "revoke", "disconnect"}:
+            raise Refused("invalid", "Unknown remote access action.")
+        request = {key: message[key] for key in ("action", "state", "ticket", "deviceID", "request") if key in message}
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(55)
+                connection.connect(os.path.join(receiver.RUN_DIR, "remote.sock"))
+                connection.sendall((json.dumps(request, separators=(",", ":")) + "\n").encode())
+                with connection.makefile("rb") as stream:
+                    line = stream.readline(65537)
+                if len(line) > 65536:
+                    raise ValueError("Remote reply is too large")
+                answer = json.loads(line)
+                if not isinstance(answer, dict) or (answer.get("ok") and not isinstance(answer.get("remote"), dict)):
+                    raise ValueError("Invalid remote reply")
+        except (OSError, ValueError, RecursionError, TypeError):
+            raise Refused("unavailable", "Remote access is unavailable. Update the receiver package or try again.") from None
+        if not answer.get("ok"):
+            raise Refused("remote", str(answer.get("message", "Remote access failed."))[:300])
+        return {"remote": answer["remote"]}
+
+    def op_code(self, client: Client, rid, message: dict):
+        if message.get("reset") is True:
+            with self.lock:
+                self.identity["code"] = receiver.new_admin_code()
+                self.save_identity()
+                others = [c for c in self.clients if c is not client]
+            for other in others:
+                other.authorized = False
+            log("A new admin code, made in the app; other devices need it now")
+            self.after(None, force=True)
+        return {"code": self.identity["code"]}
+
+    def after(self, client: Client | None, force: bool = False):
+        """Sends the state soon after a reply (to `client` at once, since its "authorized" changed)."""
+        if client is not None:
+            threading.Timer(0.05, lambda: client.send({"event": "state",
+                                                       "state": self.state_for(client, self.current_state())})).start()
+        threading.Timer(0.1, lambda: self.send_state(force=force)).start()
+
+    def apply(self, request: dict) -> dict:
+        with self.apply_lock:
+            return self.hardware.apply(request)
+
+    def apply_in_background(self, request: dict, what: str):
+        def run():
+            result = self.apply(request)
+            if not result.get("ok"):
+                log(f"Couldn't {what}: {result.get('error')}")
+            self.wake.set()
+        threading.Thread(target=run, daemon=True).start()
+
+    def op_assign(self, client: Client, rid, message: dict):
+        chosen = message.get("dongles", {})
+        unpin = message.get("unpin") is True
+        if not isinstance(chosen, dict) or (not chosen and not unpin):
+            raise Refused("invalid", "Say which dongle does what: \"dongles\": {key: role or \"none\"}.")
+        config = self.hardware.probe.config()
+        dongles = self.hardware.probe.dongles()
+        keys = {dongle_key(d, dongles): d for d in dongles}
+        for key, role in chosen.items():
+            if key not in keys:
+                raise Refused("invalid", f"There's no dongle {key} now.")
+            if role not in ROLES and role != "none":
+                raise Refused("invalid", f"{role!r} isn't a job a dongle can have.")
+        for role in ROLES:
+            given = len([k for k, r in chosen.items() if r == role])
+            if given > 1:
+                number = receiver.NUMBER_WORDS[given].lower() if given < 10 else given
+                raise Refused("invalid", f"{role_name(role)} can have one dongle, not {number}.")
+        pinned = {role: config.get(f"{role.upper()}_DONGLE", "auto").strip() for role in ROLES}
+        pinned = {role: value for role, value in pinned.items() if value.lower() != "auto"}
+        if pinned and not unpin:
+            for key, role in chosen.items():
+                d = keys[key]
+                for pinned_role, value in pinned.items():
+                    names_it = value == d.serial or value == str(d.index)
+                    if (role == pinned_role and not names_it) or (names_it and role != pinned_role):
+                        raise Refused("invalid", f"airbear.conf chooses {role_name(pinned_role)}'s dongle "
+                                                 f"({pinned_role.upper()}_DONGLE={value}); send unpin to let AirBear "
+                                                 "choose.")
+        if unpin and pinned:
+            result = self.apply({"config": {f"{role.upper()}_DONGLE": "auto" for role in pinned}})
+            if not result.get("ok"):
+                raise Refused("failed", result.get("error") or "airbear apply said no.")
+
+        # remembered under the key a dongle given a new serial will have once it's replugged
+        renamed = (receiver.read_json(receiver.ROLES_PATH) or {}).get("renamed") or {}
+        roles = {renamed.get(key, key): role for key, role in chosen.items()}
+        if roles:
+            receiver.remember_roles(roles, "chosen", hows={k: "none" for k, r in roles.items() if r == "none"})
+        log("Dongles assigned: " + ", ".join(f"{k} {r}" for k, r in chosen.items()) + (" (unpinned)" if unpin else ""))
+        self.apply_in_background({"restart": list(RADIO_UNITS)}, "restart the radio services")
+        self.after(None)
+        return {}
+
+    def op_settings(self, client: Client, rid, message: dict):
+        values = message.get("values")
+        if not isinstance(values, dict) or not values:
+            raise Refused("invalid", "Say which settings: \"values\": {key: value}.")
+        units = []
+        for key, value in values.items():
+            if key not in SETTINGS:
+                raise Refused("invalid", f"{key} isn't a setting the app can change.")
+            value = value if isinstance(value, str) else str(value)
+            problem = receiver.setting_problem(key, value)
+            if problem:
+                raise Refused("invalid", problem)
+            units += [unit for unit in SETTINGS[key][1] if unit not in units]
+        result = self.apply({"config": {k: v if isinstance(v, str) else str(v) for k, v in values.items()},
+                             "restart": units})
+        if not result.get("ok"):
+            raise Refused("failed", result.get("error") or "airbear apply said no.")
+        log("Settings: " + ", ".join(f"{k}={v}" for k, v in values.items()))
+        self.after(None)
+        return {}
+
+    def op_restart(self, client: Client, rid, message: dict):
+        what = message.get("what")
+        if what == "feeds":
+            result = self.apply({"restart": list(RADIO_UNITS)})
+            if not result.get("ok"):
+                raise Refused("failed", result.get("error") or "airbear apply said no.")
+            self.after(None)
+            return {}
+        if what == "receiver":
+            return self.power("reboot")
+        raise Refused("invalid", "Restart what: \"feeds\" or \"receiver\"?")
+
+    def op_shutdown(self, client: Client, rid, message: dict):
+        return self.power("poweroff")
+
+    def power(self, what: str):
+        if not receiver.is_yes(self.hardware.probe.config().get("ALLOW_SHUTDOWN", "yes")):
+            raise Refused("not-allowed", "Restarting and shutting down from the app are switched off on this "
+                                         "receiver (ALLOW_SHUTDOWN=no in /etc/airbear/airbear.conf).")
+        log(f"{'Rebooting' if what == 'reboot' else 'Powering off'}, as the app asked")
+        # the reply goes first: the connection won't outlast the request
+        threading.Timer(0.5, lambda: self.apply_in_background({"power": what}, what)).start()
+        return {}
+
+    # MARK: Listening and serial numbers, which take the radio services down while they run
+
+    def start_work(self, busy: dict, listening: dict | None = None):
+        with self.lock:
+            if self.busy:
+                raise Refused("busy", "The receiver is busy; try again when it's done.")
+            self.busy = busy
+            self.listening = listening
+
+    def finish_work(self, client: Client, reply: dict):
+        """Starts the radio services again, then replies and sends the state."""
+        result = self.apply({"start": list(RADIO_UNITS)})
+        if not result.get("ok"):
+            log(f"Couldn't start the radio services again: {result.get('error')}")
+        with self.lock:
+            self.busy = None
+            self.listening = None
+        client.send(reply)
+        self.send_state()
+
+    def op_listen(self, client: Client, rid, message: dict):
+        dongles = self.hardware.probe.dongles()
+        keys = {dongle_key(d, dongles): d for d in dongles}
+        listenable = [band for band, _ in LISTEN_BANDS]
+        bands = message.get("bands", listenable)
+        if not isinstance(bands, list) or not bands:
+            raise Refused("invalid", "Say which bands: \"bands\": [role, ...].")
+        for band in bands:
+            if band == "sonde":
+                raise Refused("invalid", "Sondes aren't listened for: a balloon is up only a few hours a day.")
+            if band == "dmr":
+                raise Refused("invalid", "DMR isn't listened for: a DMR radio is heard only while someone transmits.")
+            if band not in listenable:
+                raise Refused("invalid", f"{band!r} isn't a band to listen for.")
+        wanted = message.get("dongles", list(keys))
+        if not isinstance(wanted, list) or any(key not in keys for key in wanted):
+            raise Refused("invalid", "Some of those dongles aren't here now.")
+        chosen = [keys[key] for key in dict.fromkeys(wanted)]
+        if not chosen:
+            raise Refused("invalid", "There are no dongles to listen on.")
+        order = [(band, seconds) for band, seconds in LISTEN_BANDS if band in bands]
+        cancelled = threading.Event()
+        self.start_work({"op": "listen", "id": rid, "band": order[0][0], "progress": 0.0},
+                        {"id": rid, "cancelled": cancelled})
+        log(f"Listening for {', '.join(role_name(b) for b, _ in order)} on "
+            f"{', '.join(dongle_key(d, dongles) for d in chosen)}")
+        threading.Thread(target=self._listen, args=(client, rid, order, chosen, dongles, cancelled),
+                         daemon=True).start()
+        return None
+
+    def _listen(self, client: Client, rid, order: list, chosen: list[Dongle], dongles: list[Dongle],
+                cancelled: threading.Event):
+        total = sum(seconds for _, seconds in order)
+        done = 0
+        results = {dongle_key(d, dongles): {} for d in chosen}
+        config = self.hardware.probe.config()
+        current = {key: role for key, (role, _) in
+                   receiver.explain_roles(config, dongles, receiver.read_json(receiver.ROLES_PATH) or {}).items()}
+        try:
+            self.send_state()
+            stopped = self.apply({"stop": list(RADIO_UNITS)})
+            if not stopped.get("ok"):
+                raise Refused("failed", f"Couldn't pause the feeds: {stopped.get('error')}")
+            for band, seconds in order:
+                if cancelled.is_set():
+                    break
+                with self.lock:
+                    self.busy = dict(self.busy, band=band, progress=round(done / total, 3))
+                self.send_state()
+                progress = round((done + seconds) / total, 3)
+
+                def reported(key, count, band=band, progress=progress):
+                    results[key][band] = count
+                    self.broadcast({"event": "listen", "id": rid, "band": band, "dongle": key, "count": count,
+                                    "progress": progress})
+
+                self.hardware.listen(band, chosen, dongles, seconds, config, reported, cancelled)
+                done += seconds
+            if cancelled.is_set():
+                raise Refused("cancelled", "Listening was cancelled.")
+            suggested, verdicts = receiver.suggest_roles(results, current)
+            receiver.write_json(receiver.LISTEN_PATH, {"time": int(time.time()), "results": results,
+                                                       "suggested": suggested, "verdicts": verdicts})
+            log("Heard: " + "; ".join(f"{key} {verdicts[key]}" for key in results))
+            reply = {"id": rid, "ok": True, "results": results, "suggested": suggested, "verdicts": verdicts}
+        except Refused as e:
+            reply = {"id": rid, "ok": False, "error": e.code, "message": e.message}
+        except Exception as e:
+            log(f"Listening failed: {e!r}")
+            reply = {"id": rid, "ok": False, "error": "failed", "message": f"Listening failed: {e}"}
+        self.finish_work(client, reply)
+
+    def op_cancel(self, client: Client, rid, message: dict):
+        with self.lock:
+            listening = self.listening
+        if not listening or listening["id"] != message.get("of"):
+            raise Refused("invalid", "That isn't listening now.")
+        listening["cancelled"].set()
+        self.hardware.stop_listening()
+        return {}
+
+    def op_serials(self, client: Client, rid, message: dict):
+        dongles = self.hardware.probe.dongles()
+        keys = {dongle_key(d, dongles): d for d in dongles}
+        if message.get("fix") is True:
+            serials = self.serials_needed(dongles)
+        elif isinstance(message.get("dongles"), dict) and message["dongles"]:
+            serials = {}
+            for key, serial in message["dongles"].items():
+                if key not in keys:
+                    raise Refused("invalid", f"There's no dongle {key} now.")
+                if not isinstance(serial, str) or not re.fullmatch(SERIAL_PATTERN, serial):
+                    raise Refused("invalid", "A serial number is 1 to 16 letters, digits, - and _.")
+                serials[keys[key].index] = serial
+            after = [serials.get(d.index, d.serial) for d in dongles]
+            if any(after.count(serial) > 1 for serial in serials.values()):
+                raise Refused("invalid", "Each dongle needs a serial number no other dongle has.")
+        else:
+            raise Refused("invalid", "Say which serial numbers: \"fix\": true, or \"dongles\": {key: serial}.")
+        if not serials:
+            return {"replug": False}
+        self.start_work({"op": "serials"})
+        log("Serial numbers: " + ", ".join(f"dongle {index} {serial}" for index, serial in serials.items()))
+        threading.Thread(target=self._serials, args=(client, rid, serials, dongles), daemon=True).start()
+        return None
+
+    def serials_needed(self, dongles: list[Dongle]) -> dict:
+        """A serial of its own, AIRBEARn (the first free), for each dongle that shares one, and for the sonde dongle
+        when its serial is a number: {dongle index: serial}. (A dongle whose serial can't be read can't be written
+        either.)"""
+        config = self.hardware.probe.config()
+        assigned, _ = receiver.assign_roles(config, dongles, receiver.remembered_roles())
+        sonde = assigned.get("sonde")
+        needy = [d for d in dongles if d.serial and sum(1 for e in dongles if e.serial == d.serial) > 1]
+        if isinstance(sonde, Dongle) and receiver.sonde_serial_needs_fixing(sonde, dongles):
+            needy.append(sonde)
+        taken = {d.serial for d in dongles}
+        names = (f"AIRBEAR{n}" for n in range(1, 1000) if f"AIRBEAR{n}" not in taken)
+        return {d.index: next(names) for d in sorted(needy, key=lambda d: d.index)}
+
+    def _serials(self, client: Client, rid, serials: dict, dongles: list[Dongle]):
+        try:
+            self.send_state()
+            stopped = self.apply({"stop": list(RADIO_UNITS)})
+            if not stopped.get("ok"):
+                raise Refused("failed", f"Couldn't pause the feeds: {stopped.get('error')}")
+            replug, problems = self.hardware.write_serials(serials, dongles)
+            if problems:
+                raise Refused("failed", "Couldn't write the serial number of " + "; ".join(problems))
+            if replug:
+                log("A dongle couldn't be reset: it reads its new serial number once it's unplugged and plugged in")
+            reply = {"id": rid, "ok": True, "replug": replug}
+        except Refused as e:
+            reply = {"id": rid, "ok": False, "error": e.code, "message": e.message}
+        except Exception as e:
+            log(f"Writing serial numbers failed: {e!r}")
+            reply = {"id": rid, "ok": False, "error": "failed", "message": f"Writing serial numbers failed: {e}"}
+        self.finish_work(client, reply)
+
+
+#
+# MARK: - Main
+#
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="AirBear admin: the app manages the receiver's hardware through it.")
+    parser.add_argument("--port", type=int, default=ADMIN_PORT, help=f"TCP port (default {ADMIN_PORT})")
+    parser.add_argument("--simulate", metavar="SCENARIO",
+                        help="simulated hardware from a scenario (test/admin-scenarios)")
+    parser.add_argument("--state-dir", help="with --simulate: where admin.json, dongles.json and the rest are kept")
+    parser.add_argument("--listen-seconds", type=float, help="with --simulate: how long a whole listen takes")
+    args = parser.parse_args(argv)
+    if args.simulate:
+        if not args.state_dir:
+            parser.error("--simulate needs --state-dir")
+        hardware = Simulation(args.simulate, args.state_dir, args.listen_seconds)
+    elif args.state_dir or args.listen_seconds is not None:
+        parser.error("--state-dir and --listen-seconds go with --simulate")
+    else:
+        os.makedirs(receiver.RUN_DIR, exist_ok=True)
+        hardware = Hardware()
+    try:
+        admin = Admin(hardware, args.port)
+    except OSError as e:
+        log(f"Can't serve on TCP port {args.port} ({e.strerror})")
+        return 1
+    log(f"Serving the admin protocol on TCP port {admin.port}" +
+        (f", simulating {os.path.basename(args.simulate)} in {hardware.state_dir}" if args.simulate else ""))
+    if args.simulate:
+        log(f"(simulated) admin code {admin.identity['code']}, " +
+            ("claimed" if admin.identity.get("claimed") else "not claimed yet"))
+    admin.serve()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

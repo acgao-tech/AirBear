@@ -1,0 +1,28 @@
+#!/bin/sh
+#
+# UAT: runs dump978-fa, the 978 MHz decoder that comes with AirBear, on the UAT dongle. The app reads decoded
+# aircraft as JSON, one line per message, from TCP port 30979. The raw frames, ground station uplinks included, are
+# on 30978, for FIS-B weather and other tools. Outside the United States there is nothing to hear.
+#
+# "airbear dongle uat soapy" waits for the dongle and names it the way SoapySDR expects, so a missing dongle doesn't
+# restart this service over and over. If the dongle goes away while running, dump978-fa exits, systemd starts this
+# again, and it waits again.
+#
+set -eu
+
+DEVICE=$(airbear dongle uat soapy)
+if [ "$DEVICE" = none ]; then
+  echo "UAT is switched off (UAT_DONGLE=none in /etc/airbear/airbear.conf)"
+  exec sleep infinity
+fi
+
+# Looking for its dongle, SoapySDR opens every other free one for a moment. Another feed's decoder starting at the
+# same time can then fail to open its own (systemd restarts it, but it logs a failure), so this gives the others the
+# first few seconds.
+sleep 5
+
+echo "Decoding UAT from $DEVICE"
+
+# CS8 is the RTL-SDR's own sample format through SoapySDR. The gain is dump978's default, the tuner's maximum, as
+# FlightAware ships it. Both ports are outputs only, on every interface (dump978 listens on IPv4).
+exec /usr/lib/airbear/dump978-fa --sdr "$DEVICE" --format CS8 --raw-port 30978 --json-port 30979

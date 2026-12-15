@@ -1,0 +1,143 @@
+#!/usr/bin/python3
+#
+# ACARS and VDL2: serves the messages aircraft exchange with their airlines and air traffic control, for the app, on
+# TCP ports 15550 (ACARS) and 15555 (VDL2).
+#
+# airbear-acars runs acarsdec and airbear-vdl2 runs dumpvdl2, each on a dongle of its own; neither decoder can serve
+# TCP, so each sends its messages, one JSON object per datagram, to UDP 127.0.0.1 on the same port number, and this
+# passes each one on as a line to every client:
+#
+#   {"timestamp":1792675622.99,"station_id":"atc-pi2","channel":3,"freq":131.550,"level":-19.0,"noise":-76.2,
+#    "error":0,"mode":"2","label":"H1","block_id":"4","ack":false,"tail":"N123DL","flight":"DL0123",...,
+#    "app":{"name":"acarsdec","ver":"4.6"}}
+#   {"vdl2":{"app":{"name":"dumpvdl2","ver":"2.7.0"},"station":"atc-pi2","t":{"sec":1792675631,"usec":26119},
+#    "freq":136975000,...,"avlc":{"src":{"addr":"A1B2C3","type":"Aircraft","status":"Airborne"},...}}}
+#
+# The JSON goes through as the decoders wrote it (the app reads both formats, and so do ACARS Hub and acars_router,
+# whose TCP ports these are), checked only to be one object on one line; anything else is counted and dropped. The
+# ports are open whether or not a decoder is running. Writes the messages each link has passed on to
+# /run/airbear/datalink.json for "airbear status". Nothing leaves the receiver but these two ports.
+#
+import collections
+import os
+import select
+import signal
+import socket
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/lib/airbear")
+
+from airbear_receiver import DATALINK_PORTS, DATALINK_STATUS_PATH, RUN_DIR, LineServer, log, write_json
+
+STATUS_SECONDS = 5
+MINUTE = 60
+MAX_DATAGRAM = 65535
+
+
+def message_line(datagram: bytes):
+    """The line to serve for one datagram, or None if it isn't one JSON object: decoded as UTF-8 (the decoders write
+    ASCII, escaping anything else), trimmed, and starting with "{" and ending with "}" with no line break inside. The
+    app parses it; parsing it here too, for every message at a busy airport, would only cost the Pi."""
+    text = datagram.decode("utf-8", "replace").strip()
+    if len(text) < 2 or text[0] != "{" or text[-1] != "}" or "\n" in text or "\r" in text:
+        return None
+    return text
+
+
+class Link:
+    """One decoder's messages: datagrams in on UDP, lines out to the app's clients, and the counts for the status."""
+
+    def __init__(self, name: str, server: LineServer, udp_port: int):
+        self.name = name
+        self.server = server
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(("127.0.0.1", udp_port))
+        self.recent = collections.deque()
+        self.total = 0
+        self.malformed = 0
+        self.last = None
+        self.complained = False
+
+    def receive(self, now: float):
+        datagram = self.socket.recv(MAX_DATAGRAM)
+        line = message_line(datagram)
+        if line is None:
+            self.malformed += 1
+            if not self.complained:
+                log(f"{self.name}: dropped a datagram that isn't one JSON object ({datagram[:60]!r}); "
+                    "the rest like it are counted in airbear status")
+                self.complained = True
+            return
+        self.server.send(line)
+        self.total += 1
+        self.last = now
+        self.recent.append(now)
+
+    def status(self, now: float) -> dict:
+        while self.recent and now - self.recent[0] > MINUTE:
+            self.recent.popleft()
+        self.server.prune()
+        return {"minute": len(self.recent), "total": self.total, "last": int(self.last) if self.last else None,
+                "malformed": self.malformed, "clients": len(self.server.clients)}
+
+
+class Datalink:
+    """Both links, served by one loop."""
+
+    def __init__(self, ports: dict = DATALINK_PORTS, udp_ports: dict | None = None):
+        udp_ports = udp_ports or ports
+        # TCP first, so the app can connect before the decoders send anything
+        servers = {name: LineServer(port) for name, port in ports.items()}
+        self.links = {name: Link(name, servers[name], udp_ports[name]) for name in ports}
+        self.by_socket = {link.socket: link for link in self.links.values()}
+
+    def step(self, timeout: float = 1.0):
+        """Passes on whatever arrives within `timeout` seconds."""
+        try:
+            ready, _, _ = select.select(list(self.by_socket), [], [], timeout)
+        except InterruptedError:
+            return
+        now = time.time()
+        for sock in ready:
+            self.by_socket[sock].receive(now)
+
+    def status(self, now: float) -> dict:
+        return {"links": {name: link.status(now) for name, link in self.links.items()}, "time": int(now)}
+
+
+def clear_status():
+    try:
+        os.remove(DATALINK_STATUS_PATH)
+    except OSError:
+        pass
+
+
+def main():
+    os.makedirs(RUN_DIR, exist_ok=True)
+    clear_status()
+    datalink = Datalink()
+    log("Serving ACARS on TCP port %d and VDL2 on TCP port %d" % (DATALINK_PORTS["acars"], DATALINK_PORTS["vdl2"]))
+
+    stopping = []
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: stopping.append(True))
+
+    # (the status file every five seconds by the monotonic clock: a Pi has no clock of its own, and when NTP set the
+    # receiver's clock back a day, the status file stopped until it had caught up again)
+    written = float("-inf")
+    while not stopping:
+        datalink.step()
+        now, tick = time.time(), time.monotonic()
+        if tick - written >= STATUS_SECONDS:
+            written = tick
+            try:
+                write_json(DATALINK_STATUS_PATH, datalink.status(now))
+            except OSError:
+                pass
+    clear_status()
+
+
+if __name__ == "__main__":
+    main()

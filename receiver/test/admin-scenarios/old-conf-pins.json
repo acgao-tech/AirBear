@@ -1,0 +1,24 @@
+{
+  "description": "A receiver set up by hand before 1.8.0: airbear.conf pins ADS-B to RTL1090 and switches AIS off, setup remembered APRS, a third dongle (SPARE) is the one left over and goes to ACARS, ALLOW_SHUTDOWN=no, and another device has claimed it (code 4HXN-PZ7C).",
+  "receiver": {"name": "hamshack-pi", "addresses": ["192.168.0.50", "10.8.0.3"], "id": "c2f94b06-7d1e-4a3c-b5e8-6f0a2d9c4e71"},
+  "admin": {"code": "4HXN-PZ7C", "claimed": true, "claimedBy": "Shack iPad"},
+  "conf": {"ADSB_DONGLE": "RTL1090", "AIS_DONGLE": "none", "ALLOW_SHUTDOWN": "no", "APRS_FREQUENCY": "144.8M",
+           "LATITUDE": "51.4779", "LONGITUDE": "-0.0015",
+           "ACARS_FREQUENCIES": "131.525 131.550 131.725 131.825 131.850", "VDL2_FREQUENCIES": "136.975 136.725 136.775 136.875"},
+  "dongles": [
+    {"index": 0, "serial": "RTL1090", "name": "Realtek, RTL2838UHIDIR", "usb": "1-1",
+     "hears": {"adsb": 1204, "uat": 0, "vdl2": 0, "acars": 0, "ais": 0, "aprs": 0}},
+    {"index": 1, "serial": "RTLAPRS", "name": "Realtek, RTL2838UHIDIR", "usb": "1-2",
+     "hears": {"adsb": 0, "uat": 0, "vdl2": 0, "acars": 0, "ais": 0, "aprs": 11}},
+    {"index": 2, "serial": "SPARE", "name": "Realtek, RTL2838UHIDIR", "usb": "1-3",
+     "hears": {"adsb": 3, "uat": 0, "vdl2": 7, "acars": 5, "ais": 0, "aprs": 0}}
+  ],
+  "remembered": {"roles": {"RTLAPRS": "aprs"}, "how": "chosen"},
+  "clients": {"30047": 1, "8001": 1, "15550": 1},
+  "status": {
+    "aprs": {"hour": 4, "total": 96, "lastAgo": 600, "startedAgo": 172800, "clients": 1},
+    "datalink": {"timeAgo": 0, "links": {"acars": {"minute": 3, "total": 1800, "lastAgo": 12, "malformed": 0, "clients": 1},
+                                         "vdl2": {"minute": 0, "total": 0, "last": null, "malformed": 0, "clients": 0}}}
+  },
+  "delay": 10
+}

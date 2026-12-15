@@ -1,0 +1,255 @@
+#!/usr/bin/python3
+#
+# GPS: serves the GPS's NMEA sentences on TCP port 10110, for the app.
+#
+# Reads them from gpsd when it's running (so the two don't fight over the serial port), and otherwise finds the
+# GPS itself: the first USB serial device that speaks NMEA at a common baud rate. Keeps looking while there's
+# none, and starts looking again when it goes away.
+#
+# Writes the latest fix to /run/airbear/gps.json for "airbear status" and the ADS-B decoder's location.
+#
+import glob
+import itertools
+import os
+import select
+import socket
+import sys
+import termios
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/lib/airbear")
+
+from airbear_receiver import GPS_STATUS_PATH, RUN_DIR, LineServer, log, read_config, write_json
+
+PORT = 10110
+BAUD_RATES = [4800, 9600, 38400, 115200]
+BAUD_CONSTANTS = {4800: termios.B4800, 9600: termios.B9600, 38400: termios.B38400, 115200: termios.B115200}
+PROBE_SECONDS = 3
+RESCAN_SECONDS = 10
+MAX_LINE = 512
+
+
+def nmea_valid(line: str) -> bool:
+    """A sentence with a correct checksum: $...*hh"""
+    if not line.startswith("$") or "*" not in line:
+        return False
+    body, _, checksum = line[1:].partition("*")
+    value = 0
+    for c in body.encode("ascii", "replace"):
+        value ^= c
+    try:
+        return int(checksum[:2], 16) == value
+    except ValueError:
+        return False
+
+
+#
+# MARK: - Fix
+#
+class Fix:
+    """The latest position, from RMC and GGA sentences."""
+
+    def __init__(self, device: str):
+        self.device = device
+        self.state = {"device": device, "fix": False, "latitude": None, "longitude": None, "satellites": None}
+        self.written = 0.0
+
+    def update(self, line: str):
+        fields = line.split("*")[0].split(",")
+        kind = fields[0][3:]
+        try:
+            if kind == "RMC" and len(fields) > 6:
+                self.state["fix"] = fields[2] == "A"
+                if self.state["fix"]:
+                    self.state["latitude"] = degrees(fields[3], fields[4])
+                    self.state["longitude"] = degrees(fields[5], fields[6])
+            elif kind == "GGA" and len(fields) > 7:
+                self.state["satellites"] = int(fields[7]) if fields[7] else None
+        except ValueError:
+            pass
+
+        now = time.monotonic()
+        if now - self.written >= 5:
+            self.written = now
+            self.write()
+
+    def write(self):
+        try:
+            write_json(GPS_STATUS_PATH, self.state)
+        except OSError:
+            pass
+
+
+def degrees(value: str, hemisphere: str) -> float:
+    v = float(value)
+    d = int(v // 100) + (v % 100) / 60
+    return -d if hemisphere in ("S", "W") else d
+
+
+def clear_status():
+    try:
+        os.remove(GPS_STATUS_PATH)
+    except OSError:
+        pass
+
+
+#
+# MARK: - Sources
+#
+def gpsd_lines():
+    """NMEA from gpsd, if it's running and has a GPS."""
+    try:
+        sock = socket.create_connection(("127.0.0.1", 2947), timeout=2)
+    except OSError:
+        return None
+    try:
+        sock.sendall(b'?WATCH={"enable":true,"nmea":true}\n')
+        sock.settimeout(5)
+        stream = sock.makefile("rb")
+        for raw in stream:
+            line = raw.decode("ascii", "replace").strip()
+            if nmea_valid(line):
+                sock.settimeout(30)
+                return "gpsd", itertools.chain([line], read_lines(stream))
+    except OSError:
+        pass
+    sock.close()
+    return None
+
+
+def serial_candidates(setting: str):
+    if setting not in ("", "auto"):
+        return [setting]
+    found = []
+    for path in sorted(glob.glob("/dev/serial/by-id/*")) + sorted(glob.glob("/dev/ttyUSB*")) + sorted(glob.glob("/dev/ttyACM*")):
+        real = os.path.realpath(path)
+        if real not in found:
+            found.append(real)
+    return found
+
+
+def open_serial(path: str, baud: int):
+    fd = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    attrs = termios.tcgetattr(fd)
+    attrs[0] = termios.IGNPAR                                          # iflag
+    attrs[1] = 0                                                       # oflag
+    attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL           # cflag
+    attrs[3] = 0                                                       # lflag
+    attrs[4] = attrs[5] = BAUD_CONSTANTS[baud]
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    termios.tcflush(fd, termios.TCIFLUSH)
+    return fd
+
+
+def serial_lines(path: str, baud: int, fd: int):
+    """Lines from an open serial port, until it fails or goes quiet for 10 seconds."""
+    buffer = b""
+    try:
+        while True:
+            ready, _, _ = select.select([fd], [], [], 10)
+            if not ready:
+                return
+            chunk = os.read(fd, 1024)
+            if not chunk:
+                return
+            buffer += chunk
+            while b"\n" in buffer:
+                raw, buffer = buffer.split(b"\n", 1)
+                yield raw.decode("ascii", "replace").strip()
+            if len(buffer) > MAX_LINE:
+                buffer = b""
+    except OSError:
+        return
+    finally:
+        os.close(fd)
+
+
+def probe_serial(path: str):
+    """The baud rate at which a device sends valid NMEA, and the open port, or None."""
+    for baud in BAUD_RATES:
+        try:
+            fd = open_serial(path, baud)
+        except (OSError, termios.error):
+            return None
+        deadline = time.monotonic() + PROBE_SECONDS
+        buffer = b""
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([fd], [], [], 0.5)
+            if not ready:
+                continue
+            try:
+                buffer += os.read(fd, 1024)
+            except OSError:
+                break
+            lines = buffer.split(b"\n")
+            if any(nmea_valid(l.decode("ascii", "replace").strip()) for l in lines[:-1]):
+                return baud, fd
+            buffer = lines[-1][-MAX_LINE:]
+        os.close(fd)
+    return None
+
+
+def find_source(setting: str):
+    found = gpsd_lines()
+    if found:
+        return found
+    for path in serial_candidates(setting):
+        probed = probe_serial(path)
+        if probed:
+            baud, fd = probed
+            return f"{path} at {baud} baud", serial_lines(path, baud, fd)
+    return None
+
+
+def read_lines(stream):
+    """Lines from a socket, until it closes or goes quiet past its timeout."""
+    try:
+        for raw in stream:
+            yield raw.decode("ascii", "replace").strip()
+    except OSError:
+        return
+
+
+#
+# MARK: - Main
+#
+def main():
+    setting = read_config().get("GPS_DEVICE", "auto").strip()
+    os.makedirs(RUN_DIR, exist_ok=True)
+    clear_status()
+
+    if setting.lower() == "none":
+        log("GPS is switched off (GPS_DEVICE=none)")
+        while True:
+            time.sleep(3600)
+
+    server = LineServer(PORT, ending="\r\n", retry_seconds=RESCAN_SECONDS)
+    log(f"Serving NMEA on TCP port {PORT}")
+    announced = False
+
+    while True:
+        found = find_source(setting)
+        if not found:
+            if not announced:
+                log("No GPS found yet; looking every few seconds")
+                announced = True
+            time.sleep(RESCAN_SECONDS)
+            continue
+
+        name, lines = found
+        log(f"Reading the GPS from {name}")
+        announced = False
+        fix = Fix(name)
+        fix.write()
+        for line in lines:
+            if nmea_valid(line):
+                server.send(line)
+                fix.update(line)
+        log(f"Lost the GPS ({name})")
+        clear_status()
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()

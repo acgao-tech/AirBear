@@ -1,0 +1,898 @@
+#!/usr/bin/python3
+#
+# Remote ID: serves the drone broadcasts this receiver hears on TCP port 3411, for the app.
+#
+# Drones broadcast Remote ID (ASTM F3411, EN 4709-002) over Bluetooth and Wi-Fi. This listens with:
+#
+# - The Pi's Bluetooth adapter, through BlueZ, beside the bridge that advertises on it: a discovery session that
+#   reports every advertisement, from which it takes the service data for UUID FFFA. RID_BLUETOOTH in airbear.conf:
+#   "auto" takes the first adapter, a name such as hci1 chooses one, "none" switches Bluetooth off.
+# - A Wi-Fi adapter that can listen in monitor mode, for the drones that broadcast over Wi-Fi (beacons and NAN).
+#   RID_WIFI_DEVICE: "auto" takes the first one that's idle (not carrying the Pi's network connection, nor connected
+#   to another network), a name such as wlan1 chooses one, "none" switches Wi-Fi off. It adds a monitor interface,
+#   airbear0, on the adapter's radio, takes the adapter's own interface down (and up again when it stops, if it was
+#   up), tunes to RID_WIFI_CHANNELS (6 by default; given several, a second on each) and reads frames from a raw
+#   socket. On Pi OS 13, NetworkManager keeps a radio it manages from being tuned; "airbear setup" tells it to leave
+#   the chosen adapter alone, and the status says so when it hasn't.
+#
+# A radio that isn't there yet is looked for every 30 seconds while the other carries on.
+#
+# It doesn't decode Open Drone ID. Each frame's payload (one 25-byte message, or a message pack) goes to the app as
+# a line of JSON, and the app decodes it:
+#
+#   {"v":1,"t":1760980123.418,"src":"bt4","if":"hci0","mac":"D2:1A:7C:55:0E:91","addr":"random","rssi":-68,"ctr":41,"data":"12..."}
+#   {"v":1,"t":1760980123.902,"src":"beacon","if":"airbear0","ch":6,"mac":"60:60:1F:AB:CD:EF","ssid":"DJI-1","rssi":-55,"ctr":9,"data":"f219..."}
+#
+# src is bt4 (service data holding one message), bt5 (holding a pack, which only extended advertising can carry),
+# beacon or nan. A frame repeated by the same transmitter within 2 seconds (advertisements repeat every 100 ms or so,
+# beacons several times a second) is sent once. Each client first gets a hello line naming the radios, and again
+# when they change: {"v":1,"hello":{"receiver":"1.5.0","bt":"hci0","wifi":"wlan1 on channel 6"}}, null for a radio
+# it doesn't have.
+#
+# Writes what it's doing to /run/airbear/rid.json for "airbear status". Runs as the airbear user with two
+# capabilities and no others: CAP_NET_ADMIN for the monitor interface, CAP_NET_RAW for the raw socket.
+#
+import ctypes
+import json
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/lib/airbear")
+
+from airbear_receiver import (MONITOR_INTERFACE, RID_STATUS_PATH, RUN_DIR, VERSION, LineServer, channels_text,
+                              has_address, iw, log, monitor_capable, network_interfaces, read_config,
+                              remote_id_channels, wireless_interfaces, write_json)
+
+PORT = 3411
+RETRY_SECONDS = 30
+STATUS_SECONDS = 5
+REPEAT_SECONDS = 2
+HEARD_SECONDS = 60
+DWELL_SECONDS = 1
+
+MESSAGE_SIZE = 25
+APP_CODE = 0x0D  # Open Drone ID's application code, before the counter
+SERVICE_DATA_UUID = "0000fffa-0000-1000-8000-00805f9b34fb"  # 0xFFFA, ASTM's, for Remote ID
+BEACON_VENDOR = bytes.fromhex("fa0bbc0d")  # ASTM's OUI and type 0x0D, in a vendor-specific element
+NAN_VENDOR = bytes.fromhex("506f9a13")  # the Wi-Fi Alliance's OUI and type 0x13, NAN
+NAN_SERVICE_ID = bytes.fromhex("8869199d9209")  # the hash of "org.opendroneid.remoteid"
+
+
+#
+# MARK: - Frames
+#
+# The parsers take what a transport delivers and return what's in it, or None for anything that isn't Remote ID. The
+# sources make a frame of that: a dict of the line's keys (src, if, mac, ctr, data and whatever else the transport
+# knows) less v and t, which the feed turns into a line.
+#
+def bluetooth_frame(service_data: bytes):
+    """(src, counter, payload) from the service data for UUID FFFA: Open Drone ID's application code, the message
+    counter, then one message (Bluetooth 4 legacy advertising) or a message pack (Bluetooth 5, whose extended
+    advertising is the only kind long enough). None for anything else."""
+    if len(service_data) < 2 + MESSAGE_SIZE or service_data[0] != APP_CODE:
+        return None
+    payload = service_data[2:]
+    return ("bt5" if payload[0] >> 4 == 0xF else "bt4"), service_data[1], payload
+
+
+# (alignment, size) of the radiotap fields up to the antenna signal, by present bit: TSFT, flags, rate, channel, FHSS
+# and the antenna signal itself
+RADIOTAP_FIELDS = [(8, 8), (1, 1), (1, 1), (2, 4), (1, 2), (1, 1)]
+RADIOTAP_FCS = 0x10  # the frame ends with its 4-byte FCS
+RADIOTAP_BAD_FCS = 0x40
+
+
+def radiotap(packet: bytes):
+    """(802.11 frame, signal in dBm or None, frequency in MHz or None) from what a monitor interface captured, or None.
+    The fields come after the last present-flags word (bit 31 says another follows), each aligned to its size from
+    the start of the header; only the first word's fields up to the antenna signal are needed. The frame loses its
+    FCS when the flags say it has one; one with a bad FCS is dropped."""
+    if len(packet) < 8 or packet[0] != 0:
+        return None
+    length = int.from_bytes(packet[2:4], "little")
+    if length < 8 or length > len(packet):
+        return None
+    present = int.from_bytes(packet[4:8], "little")
+    offset, word = 8, present
+    while word & 0x80000000:
+        if offset + 4 > length:
+            return None
+        word = int.from_bytes(packet[offset:offset + 4], "little")
+        offset += 4
+    flags, frequency, signal_dbm = 0, None, None
+    for bit, (align, size) in enumerate(RADIOTAP_FIELDS):
+        if not present & (1 << bit):
+            continue
+        offset = (offset + align - 1) // align * align
+        if offset + size > length:
+            return None
+        if bit == 1:
+            flags = packet[offset]
+        elif bit == 3:
+            frequency = int.from_bytes(packet[offset:offset + 2], "little")
+        elif bit == 5:
+            signal_dbm = int.from_bytes(packet[offset:offset + 1], "little", signed=True)
+        offset += size
+    if flags & RADIOTAP_BAD_FCS:
+        return None
+    frame = packet[length:]
+    if flags & RADIOTAP_FCS:
+        frame = frame[:-4]
+    return frame, signal_dbm, frequency
+
+
+def channel_number(frequency):
+    """The Wi-Fi channel for a frequency in MHz, in the 2.4 and 5 GHz bands."""
+    if frequency == 2484:
+        return 14
+    if frequency and 2412 <= frequency < 2484:
+        return (frequency - 2407) // 5
+    if frequency and 5000 <= frequency <= 5900:
+        return (frequency - 5000) // 5
+    return None
+
+
+def mac_text(address: bytes) -> str:
+    return ":".join(f"{b:02X}" for b in address)
+
+
+def information_elements(body: bytes):
+    """(id, data) for each information element of a management frame's body."""
+    i = 0
+    while i + 2 <= len(body):
+        length = body[i + 1]
+        if i + 2 + length > len(body):
+            return
+        yield body[i], body[i + 2:i + 2 + length]
+        i += 2 + length
+
+
+def wifi_frame(frame: bytes):
+    """(src, transmitter address, counter, payload, ssid) for an 802.11 frame carrying Remote ID, or None:
+    - a beacon with ASTM's vendor-specific element (the counter, then a message pack), from its BSSID;
+    - a NAN service discovery frame (a public action frame, Wi-Fi Alliance vendor-specific, NAN) whose service
+      descriptor is Open Drone ID's, whose service info is the counter, then a message pack, from its source."""
+    if len(frame) < 24:
+        return None
+    # frame control: type and subtype in the first byte; the second says whether an HT control field follows the
+    # header (order) and whether the body is protected
+    header = 24 + (4 if frame[1] & 0x80 else 0)
+    if frame[1] & 0x40:
+        return None
+    if frame[0] == 0x80:
+        return beacon_frame(frame, header)
+    if frame[0] == 0xD0:
+        return nan_frame(frame, header)
+    return None
+
+
+def beacon_frame(frame: bytes, header: int):
+    ssid, found = None, None
+    # after the header: timestamp (8), beacon interval (2) and capabilities (2), then the elements
+    for element, data in information_elements(frame[header + 12:]):
+        if element == 0 and ssid is None:
+            ssid = data.decode("utf-8", "replace")
+        elif element == 0xDD and data[:4] == BEACON_VENDOR and found is None:
+            found = data[4:]
+    if found is None or len(found) < 1 + MESSAGE_SIZE:
+        return None
+    return "beacon", frame[16:22], found[0], found[1:], ssid
+
+
+def nan_frame(frame: bytes, header: int):
+    body = frame[header:]
+    # category 4 (public), action 9 (vendor-specific), then the Wi-Fi Alliance's NAN OUI and type
+    if len(body) < 6 or body[0] != 0x04 or body[1] != 0x09 or body[2:6] != NAN_VENDOR:
+        return None
+    i = 6
+    while i + 3 <= len(body):
+        attribute, length = body[i], int.from_bytes(body[i + 1:i + 3], "little")
+        value = body[i + 3:i + 3 + length]
+        if len(value) < length:
+            return None
+        if attribute == 0x03:  # service descriptor
+            info = nan_service_info(value)
+            if info is not None and len(info) >= 1 + MESSAGE_SIZE:
+                return "nan", frame[10:16], info[0], info[1:], None
+        i += 3 + length
+    return None
+
+
+def nan_service_info(descriptor: bytes):
+    """The service info of a NAN service descriptor attribute for Open Drone ID's service, or None. The service ID
+    (6 bytes), instance ID, requestor instance ID and service control come first, then the optional fields the
+    control bits name, in this order: binding bitmap (bit 6, 2 bytes), matching filter (bit 2), service response
+    filter (bit 3) and service info (bit 4), each of the last three a length byte and its bytes."""
+    if len(descriptor) < 9 or descriptor[:6] != NAN_SERVICE_ID:
+        return None
+    control, i = descriptor[8], 9
+    if control & 0x40:
+        i += 2
+    for bit in (0x04, 0x08):
+        if control & bit:
+            if i >= len(descriptor):
+                return None
+            i += 1 + descriptor[i]
+    if not control & 0x10 or i >= len(descriptor):
+        return None
+    info = descriptor[i + 1:i + 1 + descriptor[i]]
+    return info if len(info) == descriptor[i] else None
+
+
+def messages(payload: bytes):
+    """The 25-byte messages in a payload: itself, or a pack's. Only for counting drones."""
+    if payload[0] >> 4 != 0xF:
+        return [payload[:MESSAGE_SIZE]]
+    if len(payload) < 3 or payload[1] != MESSAGE_SIZE:
+        return []
+    return [payload[3 + MESSAGE_SIZE * n:3 + MESSAGE_SIZE * (n + 1)] for n in range(payload[2])
+            if 3 + MESSAGE_SIZE * (n + 1) <= len(payload)]
+
+
+#
+# MARK: - Feed
+#
+class Feed:
+    """Turns frames into lines for the clients: drops repeats, and keeps the counts and the drones heard for the
+    status file. The lines' times are the receiver's clock (`clock`); the repeats' two seconds and the drones' minute
+    are the monotonic clock's (`monotonic`), since NTP may set the receiver's a day at once (a Pi has no clock of its
+    own): set back, it took a frame sent again for a repeat, and a drone gone quiet for one heard, until it had caught
+    up again."""
+
+    def __init__(self, send, clock=time.time, monotonic=time.monotonic):
+        self.send = send  # sends one line to every client
+        self.clock = clock
+        self.monotonic = monotonic
+        self.sent = {}  # (src, mac, counter, payload) -> when it was last sent (monotonic)
+        self.frames = {"bt4": 0, "bt5": 0, "beacon": 0, "nan": 0}
+        self.repeats = 0
+        self.addresses = {}  # mac -> when last heard (monotonic)
+        self.ids = {}  # mac -> (ID type, ID) from its Basic ID, preferring a serial number
+
+    def add(self, frame: dict):
+        """Sends a frame as a line, unless it's a repeat: the same counter and payload from the same transmitter over
+        the same transport, sent within REPEAT_SECONDS. A transmitter that never moves its counter still gets each new
+        message through."""
+        tick = self.monotonic()
+        key = (frame["src"], frame["mac"], frame.get("ctr"), frame["data"])
+        last = self.sent.get(key)
+        if last is not None and tick - last < REPEAT_SECONDS:
+            self.repeats += 1
+            return False
+        self.sent[key] = tick
+        self.frames[frame["src"]] = self.frames.get(frame["src"], 0) + 1
+        self.note(frame["mac"], bytes.fromhex(frame["data"]), tick)
+        self.send(line(frame, self.clock()))
+        return True
+
+    def note(self, mac: str, payload: bytes, tick: float):
+        """Remembers the transmitter for the status line, with the ID from its Basic ID when it sends one (the type in
+        the high nibble of byte 1, the ID in bytes 2 to 21), so a drone heard over Bluetooth and Wi-Fi counts once."""
+        self.addresses[mac] = tick
+        for message in messages(payload):
+            if len(message) == MESSAGE_SIZE and message[0] >> 4 == 0:
+                id_type, uas_id = message[1] >> 4, message[2:22].rstrip(b"\0 ")
+                best = self.ids.get(mac)
+                if uas_id and 1 <= id_type <= 4 and (best is None or id_type <= best[0]):
+                    self.ids[mac] = (id_type, uas_id)
+
+    def drones(self) -> int:
+        """The drones heard in the last minute: by their ID, or by address for one that hasn't sent a Basic ID."""
+        now = self.monotonic()
+        return len({self.ids.get(mac, (0, mac))[1] for mac, when in self.addresses.items()
+                    if now - when < HEARD_SECONDS})
+
+    def prune(self):
+        now = self.monotonic()
+        self.sent = {k: t for k, t in self.sent.items() if now - t < REPEAT_SECONDS}
+        for mac in [m for m, t in self.addresses.items() if now - t >= HEARD_SECONDS]:
+            del self.addresses[mac]
+            self.ids.pop(mac, None)
+
+
+def line(frame: dict, now: float) -> str:
+    """A frame as the app reads it, keys in the order of the examples at the top."""
+    record = {"v": 1, "t": round(now, 3)}
+    for key in ("src", "if", "ch", "mac", "addr", "ssid", "rssi", "ctr", "data"):
+        if frame.get(key) is not None:
+            record[key] = frame[key]
+    return json.dumps(record, separators=(",", ":"))
+
+
+def hello_line(bluetooth, wifi) -> str:
+    return json.dumps({"v": 1, "hello": {"receiver": VERSION, "bt": bluetooth, "wifi": wifi}}, separators=(",", ":"))
+
+
+#
+# MARK: - Bluetooth
+#
+class BluetoothSource:
+    """Remote ID over Bluetooth, through BlueZ, on the GLib main loop. A discovery session on the adapter (LE only,
+    duplicates on, so every advertisement is reported, not just changes), shared with the bridge, which advertises on
+    the same adapter. BlueZ reports each advertisement as a PropertiesChanged signal on the device's object
+    (InterfacesAdded for a device it hasn't seen), carrying the service data and RSSI; the address is in the object
+    path and the address type only arrives when the device is added, so they're remembered per device. There's no
+    UUID filter: BlueZ matches one against the UUIDs a device lists, and a Remote ID advertisement lists none, only
+    service data."""
+
+    BLUEZ = "org.bluez"
+    OBJECT_MANAGER = "org.freedesktop.DBus.ObjectManager"
+    PROPERTIES = "org.freedesktop.DBus.Properties"
+
+    def __init__(self, setting: str, on_frame, on_change, bus=None):
+        self.setting = setting.strip()
+        self.on_frame = on_frame  # takes a frame dict
+        self.on_change = on_change  # called when the adapter or problem changes
+        self.bus = bus
+        self.adapter = None  # the object path discovering, /org/bluez/hci0
+        self.name = None  # hci0
+        self.problem = None
+        self.devices = {}  # device object path -> {"mac", "addr", "rssi"}
+        self.pending = None  # a GLib source id for a scheduled look
+        self.switched_on = False  # whether it has switched an adapter on (once, at the start, as the bridge does)
+
+    # MARK: Adapter
+
+    def start(self):
+        import dbus  # noqa: F401 (python3-dbus, only needed with Bluetooth)
+        from gi.repository import GLib
+        self.GLib = GLib
+        self.look()
+        GLib.timeout_add_seconds(RETRY_SECONDS, self._retry)
+
+    def _retry(self):
+        if self.adapter is None:
+            self.look()
+        return True
+
+    def look_soon(self, seconds: int = 2):
+        if self.pending is None:
+            self.pending = self.GLib.timeout_add_seconds(seconds, self._look_once)
+
+    def _look_once(self):
+        self.pending = None
+        self.look()
+        return False
+
+    def look(self):
+        """Finds the adapter and starts discovering on it, or says why it can't. Runs again every RETRY_SECONDS while
+        there's no adapter, and soon after bluetoothd or the adapter comes back."""
+        import dbus
+        if self.bus is None:
+            try:
+                self.bus = dbus.SystemBus()
+            except dbus.DBusException as e:
+                return self._lost("no Bluetooth adapter", f"no system bus ({e.get_dbus_message()})")
+            self._subscribe()
+
+        try:
+            manager = dbus.Interface(self.bus.get_object(self.BLUEZ, "/"), self.OBJECT_MANAGER)
+            objects = manager.GetManagedObjects(timeout=10)
+        except dbus.DBusException as e:
+            return self._lost("no Bluetooth adapter", f"bluetoothd isn't running ({e.get_dbus_name()})")
+
+        adapters = sorted(str(path) for path, interfaces in objects.items() if "org.bluez.Adapter1" in interfaces)
+        if self.setting.lower() == "auto":
+            path = adapters[0] if adapters else None
+            missing = "no Bluetooth adapter"
+        else:
+            path = f"/org/bluez/{self.setting}" if f"/org/bluez/{self.setting}" in adapters else None
+            missing = f"no Bluetooth adapter {self.setting}"
+        if path is None:
+            return self._lost(missing, missing)
+
+        props = dbus.Interface(self.bus.get_object(self.BLUEZ, path), self.PROPERTIES)
+        adapter = dbus.Interface(self.bus.get_object(self.BLUEZ, path), "org.bluez.Adapter1")
+        name = path.rsplit("/", 1)[-1]
+        try:
+            if not props.Get("org.bluez.Adapter1", "Powered", timeout=10):
+                # switched off: switch it on at the start, as the bridge does, but not again if someone switches it
+                # off later; it's looked at again when it comes back on
+                if self.switched_on:
+                    return self._lost(f"Bluetooth {name} switched off", f"{name} is switched off")
+                log(f"Switching {name} on")
+                self.switched_on = True
+                props.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True), timeout=10)
+                self.look_soon()
+                return None
+            adapter.SetDiscoveryFilter({"Transport": "le", "DuplicateData": dbus.Boolean(True)}, timeout=10)
+            adapter.StartDiscovery(timeout=10)
+        except dbus.DBusException as e:
+            if e.get_dbus_name() != "org.bluez.Error.InProgress":
+                return self._lost(f"Bluetooth can't discover on {name}", f"{name}: {e.get_dbus_message() or e}")
+
+        # the devices BlueZ already knows, for their address types
+        self.devices = {}
+        for device_path, interfaces in objects.items():
+            if str(device_path).startswith(path + "/") and "org.bluez.Device1" in interfaces:
+                self._remember(str(device_path), interfaces["org.bluez.Device1"])
+        if self.adapter != path:
+            log(f"Listening for Remote ID over Bluetooth on {name}")
+        self.adapter, self.name, self.problem = path, name, None
+        self.on_change()
+        return None
+
+    def _lost(self, problem: str, reason: str):
+        if (self.adapter, self.problem) != (None, problem):
+            log(f"No Bluetooth for Remote ID: {reason}; looking every {RETRY_SECONDS} seconds")
+        changed = self.adapter is not None or self.problem != problem
+        self.adapter, self.name, self.problem, self.devices = None, None, problem, {}
+        if changed:
+            self.on_change()
+        return None
+
+    def stop(self):
+        if self.adapter is None or self.bus is None:
+            return
+        import dbus
+        try:
+            dbus.Interface(self.bus.get_object(self.BLUEZ, self.adapter), "org.bluez.Adapter1").StopDiscovery(timeout=5)
+        except dbus.DBusException:
+            pass
+
+    def _subscribe(self):
+        receive = self.bus.add_signal_receiver
+        receive(self.interfaces_added, signal_name="InterfacesAdded", dbus_interface=self.OBJECT_MANAGER,
+                bus_name=self.BLUEZ)
+        receive(self.interfaces_removed, signal_name="InterfacesRemoved", dbus_interface=self.OBJECT_MANAGER,
+                bus_name=self.BLUEZ)
+        receive(self.properties_changed, signal_name="PropertiesChanged", dbus_interface=self.PROPERTIES,
+                arg0="org.bluez.Device1", path_keyword="path", bus_name=self.BLUEZ)
+        receive(self.adapter_changed, signal_name="PropertiesChanged", dbus_interface=self.PROPERTIES,
+                arg0="org.bluez.Adapter1", path_keyword="path", bus_name=self.BLUEZ)
+        receive(self.owner_changed, signal_name="NameOwnerChanged", dbus_interface="org.freedesktop.DBus",
+                arg0=self.BLUEZ)
+
+    # MARK: Signals
+
+    def owner_changed(self, name, old_owner, new_owner):
+        if not new_owner:
+            self._lost("no Bluetooth adapter", "bluetoothd went away")
+        else:
+            self.look_soon()
+
+    def adapter_changed(self, interface, changed, invalidated, path=None):
+        # discovery stops when the adapter is switched off or reset: look again, and when it's switched back on
+        if str(path) == self.adapter and "Discovering" in changed and not changed["Discovering"]:
+            log(f"Discovery stopped on {self.name}")
+            self.look_soon()
+        elif self.adapter is None and "Powered" in changed and changed["Powered"]:
+            self.look_soon()
+
+    def interfaces_added(self, path, interfaces):
+        if "org.bluez.Device1" in interfaces:
+            self.device_seen(str(path), interfaces["org.bluez.Device1"])
+
+    def interfaces_removed(self, path, interfaces):
+        path = str(path)
+        if "org.bluez.Adapter1" in interfaces and path == self.adapter:
+            self._lost("no Bluetooth adapter", f"{self.name} went away")
+            self.look_soon()
+        elif "org.bluez.Device1" in interfaces:
+            self.devices.pop(path, None)
+
+    def properties_changed(self, interface, changed, invalidated, path=None):
+        if interface == "org.bluez.Device1":
+            self.device_seen(str(path), changed)
+
+    def device_seen(self, path: str, props):
+        """Every advertisement of every device in range comes here; those with service data for FFFA are frames."""
+        if self.adapter is None or not path.startswith(self.adapter + "/dev_"):
+            return
+        device = self._remember(path, props)
+        service_data = props.get("ServiceData")
+        if not service_data or SERVICE_DATA_UUID not in service_data:
+            return
+        found = bluetooth_frame(bytes(service_data[SERVICE_DATA_UUID]))
+        if found is None:
+            return
+        src, counter, payload = found
+        self.on_frame({"src": src, "if": self.name, "mac": device["mac"], "addr": device.get("addr"),
+                       "rssi": device.get("rssi"), "ctr": counter, "data": payload.hex()})
+
+    def _remember(self, path: str, props) -> dict:
+        device = self.devices.get(path)
+        if device is None:
+            # /org/bluez/hci0/dev_D2_1A_7C_55_0E_91
+            device = self.devices[path] = {"mac": path.rsplit("/dev_", 1)[-1].replace("_", ":").upper()}
+        if "Address" in props:
+            device["mac"] = str(props["Address"]).upper()
+        if "AddressType" in props:
+            device["addr"] = str(props["AddressType"])
+        if "RSSI" in props:
+            device["rssi"] = int(props["RSSI"])
+        return device
+
+
+#
+# MARK: - Wi-Fi
+#
+SO_ATTACH_FILTER = 26
+ETH_P_ALL = 0x0003
+
+# A classic BPF program for the raw socket, so that of the hundreds of frames a busy channel carries each second, only
+# beacons and action frames reach Python: it reads the radiotap header's length (little-endian, at byte 2) and checks
+# the frame control byte after it.
+BPF_PROGRAM = [
+    (0x30, 0, 0, 3),  # ldb [3]          the length's high byte
+    (0x64, 0, 0, 8),  # lsh #8
+    (0x07, 0, 0, 0),  # tax
+    (0x30, 0, 0, 2),  # ldb [2]          its low byte
+    (0x4C, 0, 0, 0),  # or x
+    (0x07, 0, 0, 0),  # tax              x = the radiotap length
+    (0x50, 0, 0, 0),  # ldb [x + 0]      the frame control's first byte
+    (0x15, 1, 0, 0x80),  # jeq #0x80     beacon: keep
+    (0x15, 0, 1, 0xD0),  # jeq #0xd0     action: keep, anything else: drop
+    (0x06, 0, 0, 0x40000),  # ret #262144
+    (0x06, 0, 0, 0),  # ret #0
+]
+
+
+class WifiProblem(Exception):
+    pass
+
+
+def choose_wifi_adapter(setting: str):
+    """(interface, phy, None) for the adapter to listen with, or (None, None, the problem)."""
+    setting = setting.strip()
+    interfaces = wireless_interfaces()
+    network = network_interfaces()
+    if setting.lower() == "auto":
+        for interface, phy in interfaces.items():
+            if interface not in network and not has_address(interface) and monitor_capable(phy):
+                return interface, phy, None
+        return None, None, "no monitor-mode Wi-Fi adapter"
+    if setting == MONITOR_INTERFACE or setting not in interfaces:
+        return None, None, f"no Wi-Fi adapter {setting}"
+    if setting in network:
+        # taking it down would take the Pi off its network
+        return None, None, f"{setting} carries the network connection"
+    if not monitor_capable(interfaces[setting]):
+        return None, None, f"{setting} can't listen in monitor mode"
+    return setting, interfaces[setting], None
+
+
+def run(*command):
+    """Runs iw or ip; raises WifiProblem with what it said if it fails."""
+    try:
+        out = subprocess.run(list(command), capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise WifiProblem(str(e))
+    if out.returncode != 0:
+        said = (out.stderr or out.stdout).strip()
+        raise WifiProblem(said.splitlines()[-1] if said else f"{command[0]} failed")
+    return out.stdout
+
+
+def managed_by_networkmanager(interface: str) -> bool:
+    """Whether NetworkManager manages an interface (lists it in a state other than unmanaged)."""
+    try:
+        out = subprocess.run(["nmcli", "-t", "-f", "DEVICE,STATE", "device", "status"], capture_output=True,
+                             text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    for line in out.stdout.splitlines():
+        device, _, state = line.partition(":")
+        if device == interface:
+            return state != "unmanaged"
+    return False
+
+
+def interface_up(interface: str) -> bool:
+    try:
+        with open(f"/sys/class/net/{interface}/flags") as f:
+            return bool(int(f.read(), 16) & 1)
+    except (OSError, ValueError):
+        return False
+
+
+class WifiSource:
+    """Remote ID over Wi-Fi, on a thread of its own: finds the adapter, adds the monitor interface on its radio, tunes
+    it, reads its frames and hands the Remote ID ones to the main loop. When the adapter goes away or anything fails,
+    it removes the monitor interface, restores the adapter's own interface and starts again."""
+
+    def __init__(self, setting: str, channels: list, on_frame, on_change):
+        self.setting = setting
+        self.channels = channels
+        self.on_frame = on_frame  # called on the thread; must hand over to the main loop
+        self.on_change = on_change  # likewise
+        self.adapter = None  # wlan1, while listening
+        self.listening_channels = list(channels)  # the channels it could tune to
+        self.channel = None
+        self.problem = None
+        self.stopping = threading.Event()
+        self.sock = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stopping.set()
+        sock = self.sock
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self.thread.join(timeout=5)
+
+    def _state(self, adapter, problem):
+        if (adapter, problem) != (self.adapter, self.problem):
+            self.adapter, self.problem = adapter, problem
+            if problem:
+                log(f"No Wi-Fi for Remote ID: {problem}; looking every {RETRY_SECONDS} seconds")
+            self.on_change()
+
+    def _run(self):
+        while not self.stopping.is_set():
+            interface, phy, problem = choose_wifi_adapter(self.setting)
+            if interface is None:
+                self._state(None, problem)
+                self.stopping.wait(RETRY_SECONDS)
+                continue
+            restore = interface_up(interface)
+            try:
+                self._listen(interface, phy)
+            except (WifiProblem, OSError) as e:
+                if not self.stopping.wait(1):  # (an unplugged adapter's interfaces go one at a time)
+                    message = getattr(e, "strerror", None) or str(e)
+                    if "RF-kill" in message:
+                        message = "blocked (rfkill)"
+                    elif not os.path.exists(f"/sys/class/net/{interface}"):
+                        message = "went away"  # unplugged
+                    self._state(None, f"{interface}: {message}")
+            finally:
+                self._teardown(interface, restore)
+            self.stopping.wait(RETRY_SECONDS if self.problem else 5)
+
+    def _listen(self, interface: str, phy: str):
+        if os.path.exists(f"/sys/class/net/{MONITOR_INTERFACE}"):
+            run(iw(), "dev", MONITOR_INTERFACE, "del")  # left over from a crash
+        run(iw(), "phy", phy, "interface", "add", MONITOR_INTERFACE, "type", "monitor")
+        # the radio can only be tuned while nothing else on it is up
+        if interface_up(interface):
+            run("ip", "link", "set", interface, "down")
+        run("ip", "link", "set", MONITOR_INTERFACE, "up")
+        channels = [c for c in self.channels if self._tune(c, quiet=False)]
+        if not channels:
+            self._cant_tune(interface, self.channels)
+
+        # (protocol 0 receives nothing until the filter is on and the socket bound)
+        self.sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+        try:
+            attach_filter(self.sock)
+        except OSError as e:
+            log(f"Couldn't filter the raw socket ({e.strerror}); reading every frame")
+        self.sock.bind((MONITOR_INTERFACE, ETH_P_ALL))
+        self.sock.settimeout(0.5)
+        index = 0
+        self._tune(channels[0])
+        log(f"Listening for Remote ID over Wi-Fi on {interface} ({MONITOR_INTERFACE}, {channels_text(channels)})")
+        self.listening_channels = channels
+        self._state(interface, None)
+
+        check = time.monotonic() + DWELL_SECONDS
+        checks = 0
+        warned = 0.0
+        while not self.stopping.is_set():
+            try:
+                self._packet(self.sock.recv(65536))
+            except socket.timeout:
+                pass
+            if time.monotonic() < check:
+                continue
+            check = time.monotonic() + DWELL_SECONDS
+            checks += 1
+            if not os.path.exists(f"/sys/class/net/{MONITOR_INTERFACE}"):
+                raise WifiProblem("went away")
+            # While the adapter's own interface is up, the radio follows it rather than the monitor interface and
+            # hears nothing on the channel. NetworkManager leaves it down, but something else may bring it up.
+            if interface_up(interface):
+                if time.monotonic() - warned > 60:
+                    log(f"{interface} came up again, which stops Wi-Fi reception; taking it down")
+                    warned = time.monotonic()
+                run("ip", "link", "set", interface, "down")
+                if not self._tune(channels[index]):
+                    self._cant_tune(interface, [channels[index]])
+            elif len(channels) > 1:
+                index = (index + 1) % len(channels)
+                if not self._tune(channels[index]):
+                    self._cant_tune(interface, [channels[index]])
+            elif checks % 10 == 0 and not self._tuned(channels[0]):
+                # every 10 seconds on one channel: still there?
+                log(f"{MONITOR_INTERFACE} left channel {channels[0]}; tuning it again")
+                if not self._tune(channels[0]):
+                    self._cant_tune(interface, channels)
+
+    def _tune(self, channel: int, quiet: bool = True) -> bool:
+        """Tunes the monitor interface, and checks it took: mac80211 only tunes a radio whose open interfaces are all
+        monitors, and otherwise takes the command without a word and stays where it is. A Wi-Fi P2P device that
+        wpa_supplicant keeps on the radio for NetworkManager (Pi OS 13 does) is enough to stop it."""
+        try:
+            run(iw(), "dev", MONITOR_INTERFACE, "set", "channel", str(channel))
+        except WifiProblem as e:
+            if not quiet:
+                log(f"Can't tune to channel {channel}: {e}")
+            return False
+        if not self._tuned(channel):
+            if not quiet:
+                log(f"Tuned to channel {channel}, but the radio stayed where it was")
+            return False
+        self.channel = channel
+        return True
+
+    def _tuned(self, channel: int) -> bool:
+        try:
+            return f"channel {channel} (" in run(iw(), "dev", MONITOR_INTERFACE, "info")
+        except WifiProblem:
+            return False
+
+    def _cant_tune(self, interface: str, channels: list):
+        if managed_by_networkmanager(interface):
+            raise WifiProblem("NetworkManager uses it (sudo airbear setup can give it to AirBear)")
+        raise WifiProblem(f"can't tune to {channels_text(channels)}")
+
+    def _packet(self, packet: bytes):
+        captured = radiotap(packet) if packet else None
+        if captured is None:
+            return
+        frame, signal_dbm, frequency = captured
+        found = wifi_frame(frame)
+        if found is None:
+            return
+        src, address, counter, payload, ssid = found
+        self.on_frame({"src": src, "if": MONITOR_INTERFACE, "ch": channel_number(frequency) or self.channel,
+                       "mac": mac_text(address), "ssid": ssid or None, "rssi": signal_dbm, "ctr": counter,
+                       "data": payload.hex()})
+
+    def _teardown(self, interface: str, restore: bool):
+        sock, self.sock = self.sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if os.path.exists(f"/sys/class/net/{MONITOR_INTERFACE}"):
+            try:
+                run(iw(), "dev", MONITOR_INTERFACE, "del")
+            except WifiProblem as e:
+                if os.path.exists(f"/sys/class/net/{MONITOR_INTERFACE}"):  # (not gone with the adapter meanwhile)
+                    log(f"Couldn't remove {MONITOR_INTERFACE}: {e}")
+        if restore and os.path.exists(f"/sys/class/net/{interface}") and not interface_up(interface):
+            try:
+                run("ip", "link", "set", interface, "up")
+            except WifiProblem as e:
+                log(f"Couldn't bring {interface} back up: {e}")
+
+
+def attach_filter(sock: socket.socket):
+    code = b"".join(struct.pack("HBBI", *instruction) for instruction in BPF_PROGRAM)
+    buffer = ctypes.create_string_buffer(code)
+    program = struct.pack("HL", len(BPF_PROGRAM), ctypes.addressof(buffer))  # struct sock_fprog
+    sock.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER, program)
+
+
+#
+# MARK: - Main
+#
+class Service:
+    """The feed, the server and the two sources, with the hello line and the status file."""
+
+    def __init__(self, config: dict, port: int = PORT):
+        from gi.repository import GLib
+        self.GLib = GLib
+        self.bluetooth_setting = config.get("RID_BLUETOOTH", "auto").strip()
+        self.wifi_setting = config.get("RID_WIFI_DEVICE", "auto").strip()
+        self.channels = remote_id_channels(config.get("RID_WIFI_CHANNELS", "6"))
+        self.hello = hello_line(None, None)
+        self.server = LineServer(port, greeting=lambda: self.hello)
+        self.feed = Feed(self.server.send)
+        self.bluetooth = None
+        self.wifi = None
+        if self.bluetooth_setting.lower() != "none":
+            self.bluetooth = BluetoothSource(self.bluetooth_setting, self.feed.add, self.radios_changed)
+        if self.wifi_setting.lower() != "none":
+            self.wifi = WifiSource(self.wifi_setting, self.channels, self.from_thread(self.feed.add),
+                                   self.from_thread(self.radios_changed))
+
+    def from_thread(self, function):
+        """A function that runs `function` on the main loop, for the Wi-Fi thread."""
+        def once(*args):
+            function(*args)
+            return False
+
+        def call(*args):
+            self.GLib.idle_add(once, *args)
+        return call
+
+    def start(self):
+        if self.bluetooth:
+            self.bluetooth.start()
+        if self.wifi:
+            self.wifi.start()
+        self.write_status()
+        self.GLib.timeout_add_seconds(STATUS_SECONDS, self.write_status)
+
+    def stop(self):
+        if self.wifi:
+            self.wifi.stop()
+        if self.bluetooth:
+            self.bluetooth.stop()
+        try:
+            os.remove(RID_STATUS_PATH)
+        except OSError:
+            pass
+
+    def wifi_text(self):
+        if self.wifi is None or self.wifi.adapter is None:
+            return None
+        return f"{self.wifi.adapter} on {channels_text(self.wifi.listening_channels)}"
+
+    def radios_changed(self):
+        hello = hello_line(self.bluetooth.name if self.bluetooth else None, self.wifi_text())
+        if hello != self.hello:
+            self.hello = hello
+            self.server.send(hello)
+        self.write_status()
+
+    def write_status(self):
+        self.feed.prune()
+        self.server.prune()
+        status = {
+            "bluetooth": self.bluetooth.name if self.bluetooth else None,
+            "bluetooth_problem": (self.bluetooth.problem if self.bluetooth
+                                  else "Bluetooth switched off in airbear.conf"),
+            "wifi": self.wifi.adapter if self.wifi else None,
+            "wifi_interface": MONITOR_INTERFACE if self.wifi and self.wifi.adapter else None,
+            "channels": self.wifi.listening_channels if self.wifi else self.channels,
+            "wifi_problem": self.wifi.problem if self.wifi else "Wi-Fi switched off in airbear.conf",
+            "frames": self.feed.frames,
+            "repeats": self.feed.repeats,
+            "drones": self.feed.drones(),
+            "time": int(time.time()),
+        }
+        try:
+            write_json(RID_STATUS_PATH, status)
+        except OSError:
+            pass
+        return True
+
+
+def main():
+    config = read_config()
+    os.makedirs(RUN_DIR, exist_ok=True)
+    try:
+        os.remove(RID_STATUS_PATH)
+    except OSError:
+        pass
+
+    if config.get("RID_BLUETOOTH", "auto").strip().lower() == "none" and \
+            config.get("RID_WIFI_DEVICE", "auto").strip().lower() == "none":
+        log("Remote ID is switched off (RID_BLUETOOTH=none, RID_WIFI_DEVICE=none)")
+        while True:
+            time.sleep(3600)
+
+    import dbus.mainloop.glib
+    from gi.repository import GLib
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    loop = GLib.MainLoop()
+
+    service = Service(config)
+    log(f"Serving Remote ID on TCP port {PORT}")
+    service.start()
+    for number in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, number, lambda: loop.quit() or False)
+    loop.run()
+    service.stop()
+
+
+if __name__ == "__main__":
+    main()

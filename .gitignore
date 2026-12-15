@@ -1,0 +1,8 @@
+.DS_Store
+__pycache__/
+
+# What building the receiver leaves behind. The decoders' sources and builds in receiver/decoder/out/ are kept.
+receiver/dist/
+receiver/remote/out/
+receiver/decoder/build/
+receiver/pan/airbear-pan

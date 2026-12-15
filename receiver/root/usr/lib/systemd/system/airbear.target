@@ -1,0 +1,6 @@
+[Unit]
+Description=AirBear receiver
+Wants=airbear-adsb.service airbear-aprs.service airbear-ais.service airbear-acars.service airbear-vdl2.service airbear-datalink.service airbear-uat.service airbear-sonde.service airbear-dmr.service airbear-spectrum.service airbear-rid.service airbear-gps.service airbear-history.service airbear-bridge.service airbear-admin.service airbear-remote.service airbear-apply.path airbear-poweroff.path
+
+[Install]
+WantedBy=multi-user.target
